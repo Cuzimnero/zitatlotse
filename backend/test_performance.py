@@ -255,16 +255,22 @@ class PerformanceTest(unittest.TestCase):
             calls.append(len(sources))
             return json.dumps({"assessments":[{"ref":s["ref"], "stance":"pro" if s["ref"] % 2 else "contra",
                 "reason":"Synthetic reason", "scope":"direct"} for s in sources]})
-        optimized = review_evidence("Claim", hits, {"latency_optimized":True}, "en", llm)
-        self.assertEqual(calls, [24, 24])
+        deepseek = {"provider":"deepseek"}
+        cloud = {"provider":"openai", "latency_optimized":False}
+        local = {"provider":"ollama", "latency_optimized":True}
+        optimized = review_evidence("Claim", hits, deepseek, "en", llm)
+        self.assertEqual(calls, [16] * 3)
         calls.clear()
-        original = review_evidence("Claim", hits, {"latency_optimized":False}, "en", llm)
+        self.assertEqual(review_evidence("Claim", hits, cloud, "en", llm), optimized)
+        self.assertCountEqual(calls, [32, 16])
+        calls.clear()
+        original = review_evidence("Claim", hits, local, "en", llm)
         self.assertEqual(calls, [8]*6)
         self.assertEqual(optimized, original)
-        long = [{**h, "context":"Long context "*1000} for h in hits]
-        batches = list(evidence_batches(long, True))
+        long = [{**h, "context":"Long context "*2000} for h in hits]
+        batches = list(evidence_batches(long, deepseek))
         self.assertEqual(sum(len(b) for b in batches), 48)
-        self.assertTrue(all(len(b) < 24 for b in batches))
+        self.assertTrue(all(len(b) <= 4 for b in batches))
 
     def test_acceleration_setting_persists_and_rejects_non_boolean_values(self):
         with patch.object(settings_module, "DATA_DIR", self.root), \

@@ -2,9 +2,23 @@
 
 [Project page](../README.md)
 
-These are genuine captures of the installed Zitatlotse add-on running inside Zotero on Windows, taken on October 9, 2026. They show all five main tabs, evidence mode and the additional embedding settings. No reconstructed interface is used.
+## Quick chat in Zotero
 
-They predate version 0.29.0's navy, pink and cyan theme. Updated native screenshots are pending; these images document the earlier interface.
+The floating robot opens a one-line chat in the document list. This capture uses a separate demo library with fictional titles.
+
+![Zotero document list with the floating robot and an open quick chat](assets/release/quick-chat.png)
+
+## Current previews
+
+The current add-on code renders these views with synthetic data. They show the robot during AI search and the ChatGPT plan connection form.
+
+![Current AI search running with the robot and a demo library](assets/release/searching.png)
+
+![Current Connections view with the ChatGPT plan sign-in form](assets/release/chatgpt.png)
+
+## Installed Zotero captures
+
+These captures were taken in Zotero on Windows on October 9, 2026. They show all five main tabs, evidence mode and the additional embedding settings in the earlier theme.
 
 The interface follows the active Zotero language, German in these captures. All explanations here are in English. Screenshots illustrate the installed interface; they are not a certification of the packaged release or search quality.
 

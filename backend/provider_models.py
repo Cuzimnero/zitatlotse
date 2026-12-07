@@ -6,9 +6,10 @@ import urllib.request
 from urllib.parse import urlencode
 
 SUGGESTIONS = {
-    "openai": [("gpt-4.1-mini", "GPT-4.1 Mini"), ("gpt-4.1", "GPT-4.1"), ("gpt-5-mini", "GPT-5 Mini")],
-    "anthropic": [("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-opus-5-5", "Claude Opus 5.5"),
+    "openai": [("gpt-6-luna", "GPT-6 Luna"), ("gpt-6.2-sol", "GPT-6.2 Sol"), ("gpt-4.1-mini", "GPT-4.1 Mini")],
+    "anthropic": [("claude-haiku-5-5", "Claude Haiku 5.5"), ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-opus-5-5", "Claude Opus 5.5"),
                   ("claude-fable-5-1", "Claude Fable 5.1"), ("claude-haiku-4-5-20251001", "Claude Haiku 4.5")],
+    "deepseek": [("deepseek-flash", "DeepSeek Flash"), ("deepseek-v4-pro", "DeepSeek V4 Pro")],
 }
 
 

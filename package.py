@@ -18,7 +18,8 @@ TOP_LEVEL = (
     "smoke_autostart.ps1", "build_runtime.py", "test_runtime.js", "test_runtime_setup.ps1",
 )
 PLUGIN = (
-    "manifest.json", "bootstrap.js", "search.svg",
+    "manifest.json", "bootstrap.js", "search.svg", "icon-48.png", "icon-96.png",
+    "search-mascot.webp", "search-meadow.webp",
     "locale/de-DE/zitatfinder.ftl", "locale/en-US/zitatfinder.ftl",
 )
 

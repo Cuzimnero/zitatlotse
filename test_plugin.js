@@ -26,6 +26,7 @@ const context = vm.createContext({
         Items: {get: id => ({10: parent, 11: pdf})[id], getAll: async () => [parent, pdf]},
         URI: {getItemURI: item => "zotero://" + item.key},
         Libraries: {userLibraryID: 7},
+        Prefs: {get() {}},
         getActiveZoteroPane: () => null,
     },
 });
@@ -103,13 +104,19 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
     progressBar.stop();
     assert.equal(context.progressParent.track.style.display, "none");
     let sidenavStyles;
-    const xul = () => ({setAttribute() {}, addEventListener() {}, appendChild() {}});
+    const xul = (_namespace,tag) => ({
+        tag,ownerDocument:doc,style:{},classList:{add(){},remove(){},toggle(){}},
+        setAttribute() {},addEventListener() {},appendChild() {},append() {},
+    });
     const doc = {
         getElementById: id => id === "toolsMenu" ? {after() {}} : null,
         createElementNS: xul,
-        documentElement: {append(node) {sidenavStyles = node.textContent;}},
+        documentElement: {
+            setAttribute() {}, removeAttribute() {},
+            append(node) {if (node.tag === "style" && node.id === "zqs-window-style") sidenavStyles = node.textContent;},
+        },
     };
-    context.testWindow = {document: doc, MozXULElement: {insertFTLIfNeeded() {}}};
+    context.testWindow = {document:doc, clearTimeout() {}, MozXULElement:{insertFTLIfNeeded() {}}};
     vm.runInContext("onMainWindowLoad({window:testWindow}); openSearchWindow = (id, tab) => { opened = {id, tab}; }", context);
     assert.ok(sidenavStyles.includes('[data-pane$="-quote-search-section"]'),
         "The larger namespaced native icon is hidden before the sidebar renders");

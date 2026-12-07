@@ -9,6 +9,10 @@ import urllib.error
 import urllib.request
 import uuid
 
+from chatgpt_responses import responses
+from search_usage import read_model_response
+from search_activity import retrieve_page
+
 TOOL_PASSAGES = 20
 
 
@@ -59,12 +63,17 @@ def call_agent_model(messages: list, instructions: str, settings: dict, get_key,
         instructions += " The search budget is exhausted. Call finish_search now; no further searches are allowed."
     headers = {"Content-Type": "application/json"}
     payload = {"model": settings["model"]}
-    if provider == "openai":
+    if provider in {"openai", "chatgpt"}:
         url = "https://api.openai.com/v1/responses"
-        payload.update(instructions=instructions, input=messages, store=False,
-                       include=["reasoning.encrypted_content"], max_output_tokens=2048,
-                       tools=[{"type": "function", **tool, "strict": True} for tool in tools])
-        if finish_only:
+        functions = [{"type":"function", **tool, "strict":True} for tool in tools]
+        payload.update(instructions=instructions, input=messages, store=False, include=["reasoning.encrypted_content"])
+        if provider == "chatgpt":
+            payload.update(tools=[{"type":"namespace", "name":"zitatlotse",
+                                   "description":"Search the selected Zotero scope and cite retrieved passages",
+                                   "tools":functions}])
+        else:
+            payload.update(tools=functions, max_output_tokens=2048)
+        if finish_only and provider == "openai":
             payload["tool_choice"] = {"type": "function", "name": "finish_search"}
     elif provider == "anthropic":
         url = "https://api.anthropic.com/v1/messages"
@@ -90,13 +99,11 @@ def call_agent_model(messages: list, instructions: str, settings: dict, get_key,
         raise AgentSearchError("Kein Anbieter für Funktionsaufrufe gewählt")
     if provider in {"openai", "deepseek"}:
         headers["Authorization"] = "Bearer " + get_key(provider)
-    if provider != "ollama" and not get_key(provider):
+    if provider not in {"ollama", "chatgpt"} and not get_key(provider):
         raise AgentSearchError("API-Schlüssel fehlt")
     request = urllib.request.Request(url, json.dumps(payload).encode(), headers=headers, method="POST")
     try:
-        from search_budget import take_call
-        with urllib.request.urlopen(request, timeout=take_call(timeout)) as response:
-            answer = json.load(response)
+        answer = responses(payload, settings, timeout) if provider == "chatgpt" else read_model_response(request, provider, timeout)
     except urllib.error.HTTPError as exc:
         # Do not expose provider response bodies or authentication headers in the UI.
         reason = {400:"Anfrageformat oder Tool-Parameter ungültig", 401:"API-Schlüssel wurde abgelehnt",
@@ -105,7 +112,7 @@ def call_agent_model(messages: list, instructions: str, settings: dict, get_key,
         raise AgentSearchError(f"{provider}: HTTP {exc.code} – {reason}") from None
     calls = []
     finish_reason = ""
-    if provider == "openai":
+    if provider in {"openai", "chatgpt"}:
         native = answer.get("output", [])
         for item in native:
             if item.get("type") == "function_call":
@@ -142,7 +149,7 @@ def append_tool_results(messages: list, provider: str, outputs: list) -> None:
     else:
         for call, result in outputs:
             text = json.dumps(result, ensure_ascii=False)
-            if provider == "openai":
+            if provider in {"openai", "chatgpt"}:
                 messages.append({"type": "function_call_output", "call_id": call["id"], "output": text})
             elif provider == "ollama":
                 messages.append({"role": "tool", "tool_name": call["name"], "content": text})
@@ -224,8 +231,8 @@ def agentic_search(data: dict, engine, settings: dict, get_key, languages: dict,
         instructions += (" This is a claim evidence search. Start with a neutral query that can retrieve both "
                          "supporting and opposing passages. For a trade-off, seek the stated benefits and costs together. "
                          "Search a separate aspect only if it is essential and the first results leave it uncovered. "
-                         "Do not assume the claim is true or that both sides must have evidence. Collected passages will all be assessed "
-                         "separately afterwards; finish_search does not filter them in this mode.")
+                         "Do not assume the claim is true or that both sides must have evidence. A separate evidence review uses the "
+                         "collected passages afterwards; finish_search does not filter them in this mode.")
     if previous_queries:
         instructions += (" The earlier queries below have already run and yielded insufficient evidence. "
                          "If no materially different targeted query is likely to fill the gap, call finish_search "
@@ -326,10 +333,10 @@ def agentic_search(data: dict, engine, settings: dict, get_key, languages: dict,
                     continue
                 searched_this_turn = True
                 progress(phase="searching", event={"type":"search_started", "query":query, "language":language or "all"})
-                page = engine.search_page({"library_id": library_id, **scope, "query": query,
+                page = retrieve_page(engine, {"library_id": library_id, **scope, "query": query,
                                            "search_mode": settings.get("search_mode", "thorough"),
                                            "queries": {language: query} if language else {}, "limit": TOOL_PASSAGES,
-                                           "retrieval_mode":"evidence" if evidence_mode else "ai"})
+                                           "retrieval_mode":"evidence" if evidence_mode else "ai"}, progress)
                 if evidence_mode:
                     all_hits = list(page["results"])
                     while page["has_more"]:

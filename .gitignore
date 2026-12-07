@@ -24,6 +24,8 @@ service.lock
 secrets.*
 *.pem
 *.key
+*.dpapi
+*.dpapi.*.tmp
 
 # Build products and private evaluation reports.
 dist/

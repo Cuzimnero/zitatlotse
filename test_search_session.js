@@ -12,6 +12,7 @@ class Node {
         this.attributes = {};
         this.handlers = {};
         this.value = "";
+        this.scrollTop = this.scrollHeight = this.clientHeight = 0;
         this.style = {setProperty(name, value) {this[name] = value;}};
         Object.defineProperty(this.style, "cssText", {set(value) {
             for (const part of value.split(";")) {
@@ -73,18 +74,25 @@ function setup(libraryIDs = [7, 8]) {
         querySelectorAll: () => [], querySelector: () => null,
     };
     doc.documentElement = new Node(doc, "html");
+    const sidebarTimers = new Map();
+    let timerID = 0;
     const win = {document: doc, requestAnimationFrame: callback => callback(),
-        getComputedStyle: () => ({opacity: "1"})};
+        getComputedStyle: () => ({opacity: "1"}),
+        setTimeout(callback) {sidebarTimers.set(++timerID,callback);return timerID;},
+        clearTimeout(id) {sidebarTimers.delete(id);}};
     doc.defaultView = win;
     const pending = [];
     const errors = [];
     const prefWrites = [];
+    const prefs = new Map();
     const settingsWrites = [];
     const embeddingWrites = [], confirmations = [], evidenceWrites = [], evidenceReplies = [], openedURLs = [];
     const modelRequests = [], modelReplies = [], relevanceRequests = [], relevanceReplies = [];
     let holdRelevance = false;
+    const savedKeys = new Set();
+    let chatGPTConnection = {active:"",accounts:[]};
     const chatJobs = new Map(), chatReplies = [];
-    let savedSettings = {provider:"none", model:"", has_key:false, agentic_enabled:true, agentic_max_steps:3,
+    let savedSettings = {provider:"none", model:"", ollama_model:"", ollama_url:"http://127.0.0.1:11434", agentic_enabled:true, agentic_max_steps:3,
         show_ai_activity:true, search_mode:"thorough", search_language:"auto"};
     const positionRequests = [], readerOpens = [], readerNavigation = [];
     let confirmAnswer = false;
@@ -102,12 +110,16 @@ function setup(libraryIDs = [7, 8]) {
         {id:11,libraryID:7,name:"Vision",level:1,getChildItems:()=>[collectionItems.get(100)]},
         {id:12,libraryID:7,name:"Empty",level:0,getChildItems:()=>[]},
         {id:20,libraryID:8,name:"Other library",level:0,getChildItems:()=>[]}];
-    const context = vm.createContext({setTimeout: callback => callback(), clearTimeout() {}, Zotero: {
+    let clock = 0;
+    const context = vm.createContext({URL, performance:{now: () => clock}, setTimeout: callback => callback(), clearTimeout() {}, Zotero: {
         locale: "de-DE", getMainWindow: () => win, getMainWindows: () => [win], getActiveZoteroPane: () => null,
         Libraries: {userLibraryID: 7, getAll: () => libraries, get: id => libraries.find(l => l.libraryID === id)},
         Collections: {getByLibrary:id=>collections.filter(c=>c.libraryID===id),
             getByParent:id=>id===10 ? [collections[1]] : [],get:id=>collections.find(c=>c.id===id)},
-        Styles: {getVisible: () => []}, Prefs: {get() {}, set: (...args) => prefWrites.push(args)},
+        Styles: {getVisible: () => []}, Prefs: {
+            get: key => prefs.get(key),
+            set: (key,value,global) => {prefs.set(key,value);prefWrites.push([key,value,global]);},
+        },
         logError: error => errors.push(error),
         launchURL: url => openedURLs.push(url),
         Items: {get:id=>collectionItems.get(id),getAll:async id=>[...collectionItems.values()].filter(item=>item.libraryID===id),
@@ -133,13 +145,27 @@ function setup(libraryIDs = [7, 8]) {
                 positionRequests.push({data:JSON.parse(options.body),
                     resolve:value => resolve({responseText:JSON.stringify(value)})});
             });
+            if (url.endsWith("/chatgpt/accounts")) return {responseText:JSON.stringify(chatGPTConnection)};
+            if (url.endsWith("/chatgpt/start")) return {responseText:JSON.stringify({
+                attempt:"fixture-attempt", authorize_url:"https://auth.openai.com/api/accounts/authorize?state=fixture"
+            })};
+            if (url.endsWith("/chatgpt/status")) {
+                chatGPTConnection = {active:"demo-account",accounts:[{id:"demo-account",
+                    label:"Demo account",connected:true,plan_enabled:true}]};
+                return {responseText:JSON.stringify({state:"complete",connection:chatGPTConnection,first_plan:true})};
+            }
+            if (url.endsWith("/chatgpt/disconnect")) {
+                chatGPTConnection.accounts[0].connected = chatGPTConnection.accounts[0].plan_enabled = false;
+                return {responseText:JSON.stringify({revoked:true,connection:chatGPTConnection})};
+            }
             if (url.endsWith("/models")) {
                 const data = JSON.parse(options.body);
                 modelRequests.push(data);
                 const listing = modelReplies.shift() || (data.provider === "ollama"
                     ? {source:"installed", models:[{id:"gemma3:4b",label:"gemma3:4b"}]}
-                    : data.provider === "openai" ? {source:"suggestions",reason:"no_key",models:[{id:"gpt-4.1-mini",label:"GPT-4.1 Mini"},{id:"gpt-4.1",label:"GPT-4.1"}]}
-                    : data.provider === "anthropic" ? {source:"suggestions",reason:"no_key",models:[{id:"claude-sonnet-5-5",label:"Claude Sonnet 5.5"},{id:"claude-opus-5-5",label:"Claude Opus 5.5"}]}
+                    : data.provider === "openai" ? {source:"suggestions",reason:"no_key",models:[{id:"gpt-6-luna",label:"GPT-6 Luna"},{id:"gpt-4.1-mini",label:"GPT-4.1 Mini"}]}
+                    : data.provider === "anthropic" ? {source:"suggestions",reason:"no_key",models:[{id:"claude-haiku-5-5",label:"Claude Haiku 5.5"},{id:"claude-sonnet-5-5",label:"Claude Sonnet 5.5"}]}
+                    : data.provider === "chatgpt" ? {source:"chatgpt",models:[{id:"gpt-6.2-sol",label:"GPT-6.2 Sol"},{id:"gpt-6-luna",label:"GPT-6 Luna"}]}
                     : {source:"provider", models:[{id:"deepseek-flash",label:"DeepSeek Flash (deepseek-flash)"},
                         {id:"deepseek-v4-pro",label:"DeepSeek V4 Pro (deepseek-v4-pro)"}]});
                 return {responseText:JSON.stringify(listing)};
@@ -163,7 +189,7 @@ function setup(libraryIDs = [7, 8]) {
                 evidenceWrites.push(JSON.parse(options.body));
                 return {responseText:'{"job_id":"test-job"}'};
             }
-            if (url.endsWith("/evidence/status")) return {responseText:JSON.stringify(evidenceReplies.shift())};
+            if (url.endsWith("/evidence/status")) return {responseText:JSON.stringify(await evidenceReplies.shift())};
             if (url.endsWith("/evidence/cancel")) return {responseText:'{"state":"cancelled"}'};
             if (url.endsWith("/chat/start")) {
                 let id = "chat-" + chatJobs.size;
@@ -176,7 +202,7 @@ function setup(libraryIDs = [7, 8]) {
                 return {responseText:JSON.stringify({job_id:id})};
             }
             if (url.endsWith("/chat/status")) {
-                let job = chatReplies.length ? chatReplies.shift() : await chatJobs.get(JSON.parse(options.body).job_id).ready;
+                let job = await (chatReplies.length ? chatReplies.shift() : chatJobs.get(JSON.parse(options.body).job_id).ready);
                 return {responseText:JSON.stringify(job)};
             }
             if (url.endsWith("/chat/cancel")) return {responseText:'{"state":"cancelled"}'};
@@ -184,13 +210,23 @@ function setup(libraryIDs = [7, 8]) {
                 pending.push({url, data: JSON.parse(options.body),
                     resolve: result => resolve({responseText: JSON.stringify(result)}), reject});
             });
-            if (url.endsWith("/settings")) {
+            if (url.endsWith("/settings") || url.endsWith("/settings?connections=1")) {
+                let includeConnections = url.endsWith("?connections=1");
                 if (_method === "POST") {
                     let changes = JSON.parse(options.body);
                     settingsWrites.push(changes);
-                    savedSettings = {...savedSettings,...changes};
+                    let {api_key, include_connections, ...publicSettings} = changes;
+                    savedSettings = {...savedSettings,...publicSettings};
+                    if (api_key) savedKeys.add(savedSettings.provider);
+                    if (savedSettings.provider === "ollama") savedSettings.ollama_model = savedSettings.model;
+                    includeConnections = include_connections === true;
                 }
-                return {responseText: JSON.stringify(savedSettings)};
+                let response = {...savedSettings, has_key:savedKeys.has(savedSettings.provider)};
+                if (includeConnections) response.connections = {
+                    api_keys:Object.fromEntries([...savedKeys].map(provider=>[provider,true])),
+                    ollama:response.ollama_model ? {model:response.ollama_model,url:response.ollama_url} : null,
+                };
+                return {responseText: JSON.stringify(response)};
             }
             return {responseText: JSON.stringify(url.endsWith("/health") ? {ok: true, service:"zitatlotse", models_cached: true}
                 : url.includes("/status") ? {documents: 1, chunks: 2, topic_documents: 1} : {results: []})};
@@ -200,6 +236,13 @@ function setup(libraryIDs = [7, 8]) {
     return {doc, context, pending, chatReplies, errors, prefWrites, settingsWrites, embeddingWrites, confirmations, evidenceWrites, evidenceReplies, openedURLs, modelRequests, modelReplies,
         positionRequests, readerOpens, readerNavigation, relevanceRequests, relevanceReplies, embedding,
         holdRelevance: value => {holdRelevance = value;},
+        advanceClock: ms => {clock += ms;},
+        flushSidebarTimers: () => {
+            for (const [id, callback] of [...sidebarTimers]) {
+                sidebarTimers.delete(id);
+                callback();
+            }
+        },
         confirm: value => {confirmAnswer = value;},
         open: (id = 7, tab = "chat") => vm.runInContext(`openSearchWindow(${id}, "${tab}")`, context),
         node: id => doc.getElementById("zqs-" + id),
@@ -226,8 +269,12 @@ function previewHTML(doc) {
         if (node.tag === "input" && node.checked) attrs.checked = "checked";
         if (node.tag === "option" && node.value === node.parentElement?.value) attrs.selected = "selected";
         if (node.id === "zqs-brand-icon") attrs.src = "data:image/svg+xml;base64," + fs.readFileSync("plugin/search.svg").toString("base64");
+        if (node.tag === "img" && /^(search-mascot|search-meadow)\.webp$/.test(attrs.src || ""))
+            attrs.src = "data:image/webp;base64," + fs.readFileSync("plugin/" + attrs.src).toString("base64");
         if (node.tag === "details" && node.open) attrs.open = "open";
-        const content = escape(node.tag === "textarea" ? node.value : node.text) + node.children.map(serialize).join("");
+        if (node.hidden) attrs.hidden = "hidden";
+        const content = (node.tag === "style" ? node.text || "" : escape(node.tag === "textarea" ? node.value : node.text)) +
+            node.children.map(serialize).join("");
         return `<${node.tag} ${Object.entries(attrs).map(([k,v])=>k+'="'+escape(v)+'"').join(" ")}>${content}</${node.tag}>`;
     };
     return '<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Zitatlotse – Darstellungsprüfung</title></head><body style="margin:0;background:#e8e8ed">'+doc.documentElement.children.map(serialize).join("")+'</body></html>';
@@ -274,13 +321,72 @@ function previewHTML(doc) {
     languageApp.open(7, "search");await flush();
     languageApp.node("search-language").value = "en";
     await languageApp.node("search-language").fire("change");
+    vm.runInContext('Math.random = () => .75', languageApp.context);
     languageApp.node("search-input").value = "MAE";
     languageJob = languageApp.node("search-send").click();await flush();
+    const [, directBook, directLens] = languageApp.node("search-visual").children[0].children;
+    assert.equal(directLens.hidden,false,"Direct searches can choose the magnifying glass too");
+    assert.equal(directBook.hidden,true);
     assert.ok(languageApp.pending[0].url.endsWith("/search"));
     assert.equal(languageApp.pending[0].data.search_language, "en");
     assert.equal(languageApp.pending[0].data.query, "MAE");
     languageApp.pending.shift().resolve(response("Original MAE passage"));
     await languageJob;
+
+    const timingApp = setup();
+    timingApp.open(7, "search");
+    timingApp.node("search-input").value = "Mean error";
+    const timedDirect = timingApp.node("search-send").click();
+    await flush();
+    timingApp.advanceClock(1250);
+    timingApp.flushSidebarTimers();
+    assert.match(timingApp.node("search-timing").textContent, /Suchzeit 1,3 s/);
+    assert.doesNotMatch(timingApp.node("search-timing").textContent, /RAG/);
+    timingApp.pending.shift().resolve(response("Direct search passage",
+        {rag_timing:{requests:1,average_ms:318.2}}));
+    await timedDirect;
+    const directTiming = timingApp.node("search-timing").textContent;
+    assert.equal(directTiming, "Suchzeit 1,3 s · Ø RAG-Antwortzeit 318,2 ms (1 Anfrage)");
+    timingApp.open(7, "preferences");
+    assert.equal(timingApp.node("search-timing").style.display, "none");
+    timingApp.node("show-search-time").checked = false;
+    await timingApp.node("show-search-time").fire("change");
+    timingApp.advanceClock(12000);
+    timingApp.open(7, "search");
+    assert.equal(timingApp.node("search-timing").textContent, "Ø RAG-Antwortzeit 318,2 ms (1 Anfrage)");
+    timingApp.open(7, "preferences");
+    timingApp.node("show-rag-time").checked = false;
+    await timingApp.node("show-rag-time").fire("change");
+    timingApp.node("show-search-time").checked = true;
+    await timingApp.node("show-search-time").fire("change");
+    await timingApp.node("close").click();
+    timingApp.open(7, "search");
+    assert.equal(timingApp.node("search-timing").textContent, "Suchzeit 1,3 s");
+    timingApp.open(7, "preferences");
+    assert.equal(timingApp.node("show-rag-time").checked, false);
+    timingApp.node("show-rag-time").checked = true;
+    await timingApp.node("show-rag-time").fire("change");
+    timingApp.open(7, "chat");
+    assert.equal(timingApp.node("search-timing").style.display, "none");
+    timingApp.node("chat-input").value = "How is mean error calculated?";
+    const timedChat = timingApp.node("chat-send").click();
+    await flush();
+    timingApp.advanceClock(4250);
+    timingApp.pending.shift().resolve(response("AI search passage",
+        {rag_timing:{requests:2,average_ms:1050},api_timing:{requests:3,average_ms:1800}}));
+    await timedChat;
+    assert.equal(timingApp.node("search-timing").textContent,
+        "Suchzeit 4,3 s · Ø RAG-Antwortzeit 1,1 s (2 Anfragen) · Ø API-Antwortzeit 1,8 s (3 Anfragen)");
+    timingApp.open(7, "preferences");
+    const apiTime = timingApp.node("show-api-time");
+    assert.equal(apiTime.checked, true);
+    apiTime.checked = false;
+    await apiTime.fire("change");
+    timingApp.open(7, "chat");
+    assert.equal(timingApp.node("search-timing").textContent, "Suchzeit 4,3 s · Ø RAG-Antwortzeit 1,1 s (2 Anfragen)");
+    timingApp.open(8, "chat");
+    assert.equal(timingApp.node("search-timing").style.display, "none");
+    console.log("Suchzeit live und eingefroren, RAG-Mittelwert und getrennte Anzeigeeinstellungen: OK");
 
     const progressiveApp = setup();
     progressiveApp.open(7, "search");
@@ -570,6 +676,31 @@ function previewHTML(doc) {
     app.open(7, "preferences");
     await flush();
     assert.equal(app.node("search-mode").value, "thorough");
+    assert.equal(app.node("evidence-batch-size").value, "16");
+    const concurrency = app.node("evidence-deepseek-concurrency");
+    assert.equal(concurrency.value, "32");
+    const requestGroup = app.node("evidence-deepseek-burst-size");
+    const requestPause = app.node("evidence-deepseek-pause");
+    assert.equal(requestGroup.value, "16");
+    assert.equal(requestPause.value, "1");
+    requestGroup.value = "6";
+    await requestGroup.fire("change");
+    assert.deepEqual(app.settingsWrites.at(-1), {evidence_deepseek_burst_size:6});
+    requestPause.value = "2";
+    await requestPause.fire("change");
+    assert.deepEqual(app.settingsWrites.at(-1), {evidence_deepseek_pause:2});
+    concurrency.value = "128";
+    await concurrency.fire("change");
+    assert.deepEqual(app.settingsWrites.at(-1), {evidence_deepseek_concurrency:128});
+    concurrency.value = "129";
+    await concurrency.fire("change");
+    assert.equal(concurrency.value, "128");
+    app.node("evidence-batch-size").value = "160";
+    await app.node("evidence-batch-size").fire("change");
+    assert.deepEqual(app.settingsWrites.at(-1), {evidence_batch_size:160});
+    app.node("evidence-batch-size").value = "3.5";
+    await app.node("evidence-batch-size").fire("change");
+    assert.equal(app.node("evidence-batch-size").value, "160");
     assert.match(app.node("search-mode-hint").textContent, /weniger genau/);
     app.node("search-mode").value = "fast";
     await app.node("search-mode").fire("change");
@@ -578,6 +709,13 @@ function previewHTML(doc) {
     app.open(7, "preferences");
     await flush();
     assert.equal(app.node("search-mode").value, "fast", "Mode persists when reopening");
+    assert.equal(app.node("evidence-batch-size").value, "160", "The evidence batch size persists when reopening");
+    assert.equal(app.node("evidence-deepseek-concurrency").value, "128", "DeepSeek concurrency persists when reopening");
+    assert.equal(app.node("evidence-deepseek-burst-size").value, "6");
+    assert.equal(app.node("evidence-deepseek-pause").value, "2");
+    app.node("evidence-batch-size").value = "0";
+    await app.node("evidence-batch-size").fire("change");
+    assert.deepEqual(app.settingsWrites.at(-1), {evidence_batch_size:0});
     app.node("search-mode").value = "thorough";
     await app.node("search-mode").fire("change");
     assert.deepEqual(app.settingsWrites.at(-1), {search_mode:"thorough"});
@@ -632,16 +770,39 @@ function previewHTML(doc) {
     app.node("chat-input").value = "Das Modell overfittet.";
     const assessed = Array.from({length:11}, (_, i) => ({...hit("Original " + (i + 1)),
         stance:i < 6 ? "pro" : i < 10 ? "contra" : "neutral",recommended:i < 10,point:"Bewertung",reason:"Begründung"}));
-    app.evidenceReplies.push({state:"running",phase:"reviewing",completed:8,total:11}, {state:"complete",result:response("", {
+    let updateEvidence, finishEvidence;
+    const reviewProgress = {state:"running",phase:"reviewing",completed:0,total:11,
+        review_batches:{completed:0,total:2}};
+    app.evidenceReplies.push({...reviewProgress,activity:[{type:"review_batch",count:10}]},
+        new Promise(resolve => {updateEvidence = resolve;}),
+        new Promise(resolve => {finishEvidence = resolve;}));
+    const evidenceRun = app.node("chat-send").click();
+    await flush();
+    const evidenceProgress = app.node("search-visual").children[1];
+    assert.equal(evidenceProgress.attributes["aria-valuenow"], "0", "Submitting an evidence request leaves progress at zero");
+    assert.equal(evidenceProgress.children[0].style.width, "0%");
+    updateEvidence({...reviewProgress,completed:10,review_batches:{completed:1,total:2},
+        activity:[{type:"review_batch_complete",count:10,completed:10,total:11},
+            {type:"review_batch",count:1}],api_timing:{requests:1,average_ms:3400}});
+    await flush();
+    assert.equal(evidenceProgress.attributes["aria-valuenow"], "1");
+    assert.equal(evidenceProgress.attributes["aria-valuemax"], "2");
+    assert.equal(evidenceProgress.children[0].style.width, "50%", "Only the completed package counts, even when it contains most passages");
+    assert.match(evidenceProgress.children[0].attributes.class, /zqs-progress-static/);
+    assert.match(app.node("search-timing").textContent, /Ø API-Antwortzeit 3,4 s \(1 Anfrage\)/);
+    finishEvidence({state:"complete",result:response("", {
         results:assessed,selected_results:assessed.slice(0,10),reviewed:true,total_results:11,has_more:false,
-        evidence:{pro:6,contra:4,neutral:1,total:11,pro_percent:60,contra_percent:40}})});
-    await app.node("chat-send").click();
+        evidence:{pro:6,contra:4,neutral:1,total:11,found:19,pro_percent:60,contra_percent:40}})});
+    await evidenceRun;
     assert.equal(app.evidenceWrites.at(-1).mode, "evidence");
     assert.match(app.node("evidence-pro").textContent, /Original 1/);
     assert.match(app.node("evidence-contra").textContent, /Original 10/);
     assert.equal(app.node("evidence-neutral"), null);
     assert.equal(app.node("evidence-bar").children[0].style.width, "60%");
     assert.equal(app.node("evidence-bar").children[1].style.width, "40%");
+    assert.match(app.node("chat-history").children.at(-1).textContent, /Pro 60%.*Kontra 40%/);
+    assert.match(app.node("chat-history").children.at(-1).textContent, /11 von 19 Fundstellen ausgewertet/);
+    assert.match(app.node("evidence-balance").textContent, /11 von 19 Fundstellen ausgewertet/);
     await app.node("close").click();
     app.open(7);
     assert.equal(app.node("chat-mode").value, "evidence");
@@ -659,11 +820,58 @@ function previewHTML(doc) {
     assert.doesNotMatch(app.node("panel").textContent, /Open AI search/);
     assert.match(app.node("embedding-description").textContent, /Custom Hugging Face model/);
     const modelApp = setup();
-    modelApp.open(7, "connections");
+    const subscriptionApp = setup();
+    subscriptionApp.open(7, "settings");
+    await flush();
+    subscriptionApp.node("provider").value = "chatgpt";
+    await subscriptionApp.node("provider").fire("change");
+    await flush();
+    assert.equal(subscriptionApp.node("chatgpt-connection").style.display, "block");
+    assert.equal(subscriptionApp.node("key-state").parentElement.style.display, "none");
+    await subscriptionApp.node("chatgpt-sign-in").click();
+    assert.match(subscriptionApp.openedURLs.at(-1), /^https:\/\/auth\.openai\.com\/api\/accounts\/authorize\?/);
+    assert.match(subscriptionApp.node("chatgpt-status").textContent, /freigegeben/);
+    assert.equal(subscriptionApp.node("llm-model").value, "gpt-6-luna");
+    const savedSubscriptionRows = () => subscriptionApp.node("connection-list").children.map(row => row.textContent);
+    assert.deepEqual(savedSubscriptionRows(), ["ChatGPT-Abo (OpenAI)ChatGPT-Kontingent freigegeben"]);
+    await subscriptionApp.node("save-connection").click();
+    assert.equal(subscriptionApp.settingsWrites.at(-1).provider, "chatgpt");
+    assert.match(savedSubscriptionRows()[0], /ChatGPT-Abo \(OpenAI\) · Aktiv/);
+    subscriptionApp.open(7, "chat");
+    assert.equal(subscriptionApp.node("chat-plan").style.display, "flex");
+    subscriptionApp.chatReplies.push({state:"failed", error:"Usage exceeded", error_code:"subscription_sharing_usage_limit_exceeded"});
+    subscriptionApp.node("chat-input").value = "Find a supporting passage";
+    await subscriptionApp.node("chat-send").click();
+    assert.match(subscriptionApp.node("chat-plan").textContent, /Nutzungslimit erreicht/);
+    assert.match(subscriptionApp.node("chat-history").textContent, /Nutzungslimit wurde erreicht/);
+    subscriptionApp.open(7, "settings");
+    await flush();
+    subscriptionApp.node("provider").value = "openai";
+    await subscriptionApp.node("provider").fire("change");
+    subscriptionApp.node("api-key").value = "dummy-openai-key";
+    await subscriptionApp.node("save-connection").click();
+    await subscriptionApp.node("close").click();
+    subscriptionApp.open(7, "settings");
+    await flush();
+    assert.deepEqual(savedSubscriptionRows(), [
+        "OpenAI (API-Schlüssel) · AktivAPI-Schlüssel hinterlegt",
+        "ChatGPT-Abo (OpenAI)ChatGPT-Kontingent freigegeben",
+    ]);
+    subscriptionApp.node("provider").value = "chatgpt";
+    await subscriptionApp.node("provider").fire("change");
+    await flush();
+    await subscriptionApp.node("chatgpt-disconnect").click();
+    assert.equal(subscriptionApp.node("llm-model").value, "");
+    assert.deepEqual(savedSubscriptionRows(), ["OpenAI (API-Schlüssel) · AktivAPI-Schlüssel hinterlegt"]);
+
+    modelApp.open(7, "settings");
     await flush();
     modelApp.node("provider").value = "deepseek";
     await modelApp.node("provider").fire("change");
     await flush();
+    assert.equal(modelApp.node("llm-model").value, "deepseek-flash");
+    assert.equal(modelApp.node("llm-model-options").value, "deepseek-flash");
+    assert.match(modelApp.node("llm-model-options").textContent, /DeepSeek Flash.*Standard/);
     assert.match(modelApp.node("llm-model-options").textContent, /DeepSeek V4 Pro/);
     modelApp.node("llm-model-options").value = "deepseek-v4-pro";
     await modelApp.node("llm-model-options").fire("change");
@@ -676,16 +884,36 @@ function previewHTML(doc) {
     assert.equal(modelApp.modelRequests.at(-1).api_key, "dummy-new-key");
     await modelApp.node("model-refresh").click();
     assert.equal(modelApp.modelRequests.length, requestsBeforeKey + 2);
+    await modelApp.node("save-connection").click();
+    assert.equal(modelApp.node("api-key").value, "");
+    assert.match(modelApp.node("connection-list").textContent, /DeepSeek.*API-Schlüssel hinterlegt/);
+    assert.doesNotMatch(modelApp.node("connection-list").textContent, /dummy-new-key/);
+    assert.equal(modelApp.doc.documentElement.attributes["data-zqs-model-access"], "api");
     modelApp.node("provider").value = "ollama";
     await modelApp.node("provider").fire("change");
     await flush();
     assert.match(modelApp.node("llm-model-options").textContent, /gemma3:4b/);
     assert.doesNotMatch(modelApp.node("llm-model-options").textContent, /DeepSeek/);
     assert.match(modelApp.node("llm-model-info").textContent, /lokal installiertes Modell/);
-    for (const [provider, id, label] of [["openai","gpt-4.1-mini","GPT-4.1 Mini"], ["anthropic","claude-sonnet-5-5","Claude Sonnet 5.5"]]) {
+    modelApp.node("llm-model").value = "saved-local:8b";
+    await modelApp.node("save-connection").click();
+    assert.equal(modelApp.doc.documentElement.attributes["data-zqs-model-access"], "local");
+    await modelApp.node("close").click();
+    modelApp.open(7, "settings");
+    await flush();
+    assert.match(modelApp.node("connection-list").textContent, /DeepSeek.*Ollama.*saved-local:8b/);
+    modelApp.node("provider").value = "deepseek";
+    await modelApp.node("provider").fire("change");
+    assert.match(modelApp.node("key-state").textContent, /Schlüssel im System gespeichert/);
+    assert.equal(modelApp.node("api-key").value, "");
+    modelApp.node("provider").value = "ollama";
+    await modelApp.node("provider").fire("change");
+    assert.equal(modelApp.node("llm-model").value, "saved-local:8b");
+    for (const [provider, id, label] of [["openai","gpt-6-luna","GPT-6 Luna"], ["anthropic","claude-haiku-5-5","Claude Haiku 5.5"]]) {
         modelApp.node("provider").value = provider;
         await modelApp.node("provider").fire("change");
         await flush();
+        assert.equal(modelApp.node("llm-model").value, id, "New connections use the lower-cost default");
         assert.match(modelApp.node("llm-model-options").textContent, new RegExp(label));
         assert.match(modelApp.node("llm-model-info").textContent, /Modellvorschläge.*nicht geprüft/);
         modelApp.node("llm-model-options").value = id;
@@ -794,6 +1022,296 @@ function previewHTML(doc) {
     popupApp.open();
     await popupApp.doc.fire("keydown", {key:"Escape",target:popupApp.node("chat-input")});
     assert.equal(popupApp.node("overlay"), null, "Escape outside a native control closes the window");
+    // The floating robot works without an item pane, and only jumps to a verified PDF position.
+    const assistantApp = setup();
+    let activeAssistantLibrary = 7;
+    assistantApp.doc.defaultView.MozXULElement = {insertFTLIfNeeded() {}};
+    assistantApp.doc.defaultView.ZoteroPane = {getSelectedLibraryIDs:()=>[activeAssistantLibrary]};
+    const loadAssistant = () => vm.runInContext('onMainWindowLoad({window:Zotero.getMainWindow()})',assistantApp.context);
+    loadAssistant();
+    const assistantRoot = assistantApp.node("floating-assistant");
+    assert.ok(assistantRoot.parentElement === assistantApp.doc.documentElement);
+    const [launch, mini, miniStatus, miniTiming, miniReply] = assistantRoot.children;
+    const [, idleFigure, readingFigure, lensFigure] = launch.children;
+    const [miniInput] = mini.children;
+    const [miniAnswer, miniReplyTiming, dismissAnswer] = miniReply.children;
+    assert.deepEqual(mini.children.map(part => part.tag),["input"]);
+    assert.equal(miniStatus.parentElement,assistantRoot);
+    assert.equal(Boolean(idleFigure.hidden),false);
+    assert.equal(readingFigure.hidden,true);
+    assert.equal(lensFigure.hidden,true);
+    assert.equal(mini.hidden,true);
+    assert.equal(miniReply.hidden,true);
+    await launch.fire("click",{detail:1});
+    assert.equal(mini.hidden,true,"The first click waits to distinguish a double-click");
+    assistantApp.flushSidebarTimers();
+    assert.equal(mini.hidden,false);
+    assert.equal(assistantApp.doc.activeElement,miniInput);
+    await vm.runInContext('libraryCollections.set(7,10); request("/settings",{search_language:"en"})', assistantApp.context);
+    vm.runInContext('Math.random = () => .25', assistantApp.context);
+    assistantApp.chatReplies.push({state:"running",phase:"searching",activity:[{type:"model_call",round:1}]});
+    miniInput.value = "Find evidence in this collection";
+    await miniInput.fire("input");
+    const miniRequest = mini.fire("submit");
+    assert.equal(mini.hidden,true,"Submitting a question immediately folds away the input");
+    assert.equal(launch.attributes["aria-expanded"],"false");
+    assert.equal(assistantApp.doc.activeElement,launch);
+    await flush();
+    assert.equal(miniInput.readOnly,true);
+    assert.match(miniStatus.textContent,/KI plant die Suche/);
+    assert.match(miniTiming.textContent,/Suchzeit/);
+    assert.equal(idleFigure.hidden,true);
+    assert.equal(readingFigure.hidden,false,"The floating robot reads while the search runs");
+    assert.equal(lensFigure.hidden,true);
+    assert.equal(miniReply.hidden,true,"The speech bubble appears when the answer is ready");
+    assert.equal(assistantApp.pending.length,1);
+    assert.equal(assistantApp.pending[0].data.library_id,7);
+    assert.equal(assistantApp.pending[0].data.collection_id,10);
+    assert.deepEqual(assistantApp.pending[0].data.attachment_keys,["CHILD","PDF"]);
+    assert.equal(assistantApp.pending[0].data.search_language,"en");
+    assert.equal(assistantApp.pending[0].data.mode,"auto");
+    await launch.fire("click",{detail:0});
+    assert.equal(mini.hidden,false,"The input can be reopened while the search runs");
+    assert.equal(miniInput.readOnly,true);
+    assert.match(miniStatus.textContent,/KI plant die Suche/);
+    await mini.fire("keydown",{key:"Escape"});
+    assert.equal(mini.hidden,true);
+    assert.match(miniStatus.textContent,/KI plant die Suche/,"Closing the input preserves search progress");
+    let best = {...hit("Found this exact passage"),attachment_key:"CHILD",recommended:true};
+    assistantApp.pending.shift().resolve(response("An unselected passage", {
+        reviewed:true, selected_results:[best], reply:"Found a matching passage",
+        rag_timing:{requests:1,average_ms:124},
+    }));
+    await flush();
+    assert.equal(assistantApp.readerOpens.length,0,"The mini chat must not open an unmarked page");
+    assert.equal(readingFigure.hidden,true);
+    assert.equal(idleFigure.hidden,false,"The robot waves again when the answer comes back");
+    assert.equal(miniReply.hidden,false);
+    assert.equal(miniAnswer.textContent,"Found a matching passage");
+    assert.match(miniReplyTiming.textContent,/Ø RAG-Antwortzeit 124 ms/);
+    assert.equal(assistantApp.node("overlay"),null);
+    assert.equal(assistantApp.positionRequests[0].data.attachment_key,"CHILD");
+    assert.equal(assistantApp.positionRequests[0].data.quote,best.quote);
+    const exactPosition = {pageIndex:1,rects:[[10,20,30,40]]};
+    assistantApp.positionRequests.shift().resolve({position:exactPosition});
+    await miniRequest;
+    assert.equal(assistantApp.readerOpens[0].id,100);
+    assert.deepEqual(JSON.parse(JSON.stringify(assistantApp.readerNavigation[0])),{position:exactPosition});
+    assert.equal(mini.hidden,true);
+    assert.equal(assistantRoot.hidden,false,"The robot remains visible when the PDF opens");
+    assert.equal(miniStatus.textContent,"","The status clears when the PDF opens");
+    assert.equal(miniReply.hidden,false,"The answer stays visible when the PDF opens");
+    await dismissAnswer.click();
+    assert.equal(miniReply.hidden,true);
+    assert.equal(assistantApp.doc.activeElement,launch);
+
+    await launch.fire("click",{detail:0});
+    miniInput.value = "Another question";
+    vm.runInContext('Math.random = () => .75', assistantApp.context);
+    const menuRequest = mini.fire("submit");
+    await flush();
+    assert.equal(lensFigure.hidden,false,"The next search can choose the magnifying glass");
+    assert.equal(readingFigure.hidden,true);
+    vm.runInContext('Math.random = () => .25', assistantApp.context);
+    await launch.fire("click",{detail:1});
+    await launch.fire("click",{detail:2});
+    await launch.fire("dblclick",{detail:2});
+    assistantApp.flushSidebarTimers();
+    assert.equal(mini.hidden,true);
+    assert.ok(assistantApp.node("overlay"),"A double-click opens the full search directly");
+    const [, fullBook, fullLens] = assistantApp.node("search-visual").children[0].children;
+    assert.equal(fullLens.hidden,false,"Moving an active search into the full menu keeps the chosen animation");
+    assert.equal(fullBook.hidden,true);
+    await assistantApp.node("close").click();
+    assert.equal(mini.hidden,true,"Closing the large menu does not open the mini input");
+    assert.equal(lensFigure.hidden,false,"Closing the large menu resumes the same animation without opening the input");
+    assert.equal(idleFigure.hidden,true);
+    const mixedEvidence = [{...hit("Evidence from the collection"),stance:"pro",recommended:true},
+        {...hit("Additional evidence from the collection"),stance:"pro",recommended:true},
+        {...hit("Opposing evidence from the collection"),stance:"contra",recommended:true}];
+    assistantApp.pending.shift().resolve(response("Evidence from the collection", {
+        reply:"Zwei Fundstellen sprechen dafür, eine dagegen.", claim:"Die Aussage wird geprüft.",
+        results:mixedEvidence,reviewed:true,
+        evidence:{pro:2,contra:1,neutral:0,total:3,found:5,pro_percent:66.7,contra_percent:33.3},
+    }));
+    await menuRequest;
+    assert.equal(assistantApp.positionRequests.length,0);
+    assert.equal(assistantApp.readerOpens.length,1,"Opening the full menu cancels the automatic PDF jump");
+    assert.equal(miniReply.hidden,false);
+    assert.match(miniAnswer.textContent,/Zwei Fundstellen.*Pro 66\.7%.*Kontra 33\.3%/);
+    assert.match(miniAnswer.textContent,/3 von 5 Fundstellen ausgewertet/);
+    assistantApp.open(7);
+    assert.match(assistantApp.node("chat-history").textContent,/Zwei Fundstellen/);
+    assert.match(assistantApp.node("chat-results").textContent,/Evidence from the collection/);
+    assert.match(assistantApp.node("evidence-balance").textContent,/66\.7%.*33\.3%/s);
+    await assistantApp.node("close").click();
+    assert.equal(miniReply.hidden,false,"The floating assistant still shows the answer after another menu visit");
+    await dismissAnswer.click();
+    assistantApp.open(7);
+    await assistantApp.node("close").click();
+    assert.equal(miniReply.hidden,true,"Visiting the menu does not restore a dismissed answer");
+    assistantApp.open(7);
+    assistantApp.node("chat-input").value = "Belegsuche im großen Menü";
+    const fullRequest = assistantApp.node("chat-send").click();
+    await flush();
+    assistantApp.pending.shift().resolve(response("", {
+        reply:"Hier sind die Belege aus dem Hauptmenü.",
+        evidence:{pro:2,contra:1,neutral:0,total:3,found:3,pro_percent:66.7,contra_percent:33.3},
+        results:mixedEvidence,reviewed:true,
+    }));
+    await fullRequest;
+    await assistantApp.node("close").click();
+    assert.equal(mini.hidden,true);
+    assert.equal(miniReply.hidden,false,"An answer generated in the full menu is shown after closing it");
+    assert.match(miniAnswer.textContent,/Hier sind die Belege.*Pro 66\.7%.*Kontra 33\.3%/);
+    assert.match(miniAnswer.textContent,/3 Fundstellen ausgewertet/);
+    assert.equal(assistantApp.positionRequests.length,0);
+    await dismissAnswer.click();
+    await launch.fire("click",{detail:0});
+    assert.equal(miniStatus.textContent,"","Past chat answers do not appear in the mini input");
+    miniInput.value = "A question without matching sources";
+    const noMatches = mini.fire("submit");
+    await flush();
+    assistantApp.pending.shift().resolve(response("", {reply:"Keine Belege gefunden.",results:[]}));
+    await noMatches;
+    assert.equal(miniReply.hidden,false,"An answer can report that no matching passages were found");
+    assert.equal(miniAnswer.textContent,"Keine Belege gefunden.");
+    assert.equal(assistantApp.positionRequests.length,0);
+    await launch.fire("click",{detail:0});
+    miniInput.value = "Welche Belege sprechen dafür und dagegen?";
+    const missingPosition = mini.fire("submit");
+    assert.equal(miniReply.hidden,true,"Starting a new question clears the previous answer");
+    await flush();
+    const opposing = {...hit("Original opposing passage"),stance:"contra",recommended:true};
+    assistantApp.pending.shift().resolve(response("Unable to locate the source", {
+        reply:"Ein Beleg spricht dafür, einer dagegen.", claim:"Die Aussage wird geprüft.",
+        evidence:{pro:1,contra:1,neutral:0,total:2,found:5,pro_percent:50,contra_percent:50},
+        results:[opposing],selected_results:[opposing],reviewed:true,
+    }));
+    await flush();
+    assert.match(miniAnswer.textContent,/Pro 50%.*Kontra 50%/);
+    assert.match(miniAnswer.textContent,/2 von 5 Fundstellen ausgewertet/);
+    assert.equal(assistantApp.node("mini-evidence-bar").children[0].style.width,"50%");
+    assistantApp.positionRequests.shift().resolve({});
+    await missingPosition;
+    assert.equal(assistantApp.readerOpens.length,1);
+    assert.equal(mini.hidden,true);
+    assert.match(miniStatus.textContent,/genaue Stelle konnte/);
+    activeAssistantLibrary = 8;
+    vm.runInContext('floatingAssistants.get(Zotero.getMainWindow()).updateLibrary()', assistantApp.context);
+    assert.equal(miniReply.hidden,true,"Changing libraries hides the previous answer without opening the input");
+    await launch.fire("click",{detail:0});
+    assert.equal(mini.hidden,false);
+    assert.equal(miniReply.hidden,true,"The mini chat must not show another library's answer");
+    assert.equal(miniStatus.textContent,"","The mini input must not show another library's search status");
+    assistantApp.open(8,"preferences");
+    assistantApp.node("sidebar-assistant-enabled").checked = false;
+    await assistantApp.node("sidebar-assistant-enabled").fire("change");
+    assert.equal(assistantRoot.hidden,true);
+    assert.equal(mini.hidden,true);
+    assert.deepEqual(assistantApp.prefWrites.at(-1),["extensions.zitatlotse.showSidebarAssistant",false,true]);
+    loadAssistant();
+    assert.equal(assistantRoot.hidden,true,"The saved setting applies after window setup");
+    assistantApp.node("sidebar-assistant-enabled").checked = true;
+    await assistantApp.node("sidebar-assistant-enabled").fire("change");
+    assert.equal(assistantRoot.hidden,false);
+    vm.runInContext('onMainWindowUnload({window:Zotero.getMainWindow()})',assistantApp.context);
+    assert.equal(assistantApp.doc.documentElement.contains(assistantRoot),false);
+
+    // Polling and the final reply leave the reader's scroll positions alone.
+    const scrollApp = setup();
+    vm.runInContext('Math.random = () => .25', scrollApp.context);
+    scrollApp.open();
+    await flush();
+    const searchVisual = scrollApp.node("search-visual");
+    const mascot = scrollApp.node("search-mascot");
+    const mascotStage = searchVisual.children[0];
+    const lensMascot = mascotStage.children[2];
+    const finishedMascot = scrollApp.node("completion-mascot");
+    assert.equal(searchVisual.style.display, "none", "The loading mascot stays hidden while idle");
+    assert.equal(finishedMascot.style.display, "none", "There is no completion pose before a search");
+    assert.ok(mascotStage.contains(mascot));
+    assert.equal(mascotStage.children[0].attributes.src, "search-meadow.webp");
+    assert.equal(searchVisual.children[1].attributes.role, "progressbar", "The mascot sits above the progress bar");
+    const [body, head, hold, arm, tornPage, scraps, paperBall] = mascot.children;
+    const [face, eyes] = head.children;
+    const [book, supportingHand] = hold.children;
+    assert.ok([body, face, eyes, supportingHand, arm.children[0]]
+        .every(part => part.attributes.src === "search-mascot.webp"));
+    assert.equal(head.attributes.class, "zqs-mascot-reading-head");
+    assert.equal(hold.attributes.class, "zqs-mascot-book-hold");
+    assert.equal(book.attributes.class, "zqs-mascot-book");
+    assert.equal(book.children.length, 4);
+    assert.match(book.children[2].attributes.class, /zqs-mascot-book-turn/);
+    assert.equal(book.children[3].attributes.class, "zqs-mascot-book-cover");
+    assert.equal(tornPage.attributes.class, "zqs-mascot-torn-page");
+    assert.equal(scraps.attributes.class, "zqs-mascot-paper-scraps");
+    assert.equal(paperBall.attributes.class, "zqs-mascot-paper-ball");
+    let updateProgress, beginReview;
+    scrollApp.chatReplies.push(new Promise(resolve => {updateProgress = resolve;}));
+    scrollApp.chatReplies.push(new Promise(resolve => {beginReview = resolve;}));
+    scrollApp.node("chat-input").value = "Find a supporting passage";
+    const scrollJob = scrollApp.node("chat-send").click();
+    await flush();
+    assert.equal(searchVisual.style.display, "block", "The mascot appears during the search");
+    assert.equal(mascot.hidden,false);
+    assert.equal(lensMascot.hidden,true);
+    const scrollPanel = scrollApp.node("panel");
+    const scrollHistory = scrollApp.node("chat-history");
+    const originalBubble = scrollHistory.children[0];
+    scrollPanel.scrollTop = 170;
+    scrollHistory.scrollHeight = 420;
+    scrollHistory.clientHeight = 240;
+    scrollHistory.scrollTop = 45;
+    updateProgress({state:"running",phase:"searching",activity:[{type:"model_call",round:1}]});
+    await flush();
+    assert.match(scrollApp.node("ai-activity-list").textContent, /KI plant die Suche/);
+    assert.strictEqual(scrollHistory.children[0], originalBubble, "Polling must keep the original message in the DOM");
+    assert.equal(scrollPanel.scrollTop, 170);
+    assert.equal(scrollHistory.scrollTop, 45);
+    vm.runInContext('Math.random = () => .75', scrollApp.context);
+    beginReview({state:"running",phase:"reviewing",completed:2,total:5});
+    await flush();
+    assert.equal(searchVisual.style.display, "block", "The animation continues during review");
+    assert.equal(mascot.hidden,false,"Progress updates keep the selected animation");
+    assert.equal(lensMascot.hidden,true);
+    assert.equal(searchVisual.children[1].attributes["aria-valuenow"], "2");
+    assert.equal(scrollHistory.scrollTop, 45);
+    scrollApp.pending.shift().resolve(response("A supporting passage", {
+        reply:"Search completed", activity:[{type:"complete",elapsed:1}],
+    }));
+    await scrollJob;
+    assert.equal(searchVisual.style.display, "none", "The loading animation stops when the search completes");
+    assert.equal(finishedMascot.style.display, "grid");
+    assert.strictEqual(finishedMascot.parentElement, scrollApp.node("status-row"),
+        "The completion mascot uses the result status when there is no measurable free log space");
+    assert.ok(finishedMascot.children[1].children.some(part => part.attributes.class === "zqs-mascot-eyes"),
+        "The completion mascot has a separate blinking eye layer");
+    const finishedArm = finishedMascot.children[1].children.find(part => part.attributes.class === "zqs-mascot-arm");
+    assert.equal(finishedArm.children[0].attributes.class, "zqs-mascot-hand",
+        "The completion pose waves with a separate forearm");
+    assert.match(scrollHistory.textContent, /Search completed/);
+    assert.equal(scrollHistory.scrollTop, 45, "An incoming message must not interrupt reading");
+    assert.equal(scrollApp.node("chat-results").scrollRequest, undefined, "Completion must respect manual scrolling");
+    const activityListDuringOpen = scrollApp.node("ai-activity-list");
+    Object.assign(activityListDuringOpen, {offsetWidth:770,offsetHeight:200,offsetTop:54});
+    activityListDuringOpen.getBoundingClientRect = () => ({left:140,right:263.2,top:80,bottom:112,width:123.2});
+    scrollApp.doc.createRange = () => ({
+        selectNodeContents() {},
+        getClientRects() {return [{right:182,top:96,bottom:100}];},
+    });
+    await activityListDuringOpen.fire("scroll");
+    assert.equal(finishedMascot.parentElement.id, "zqs-ai-activity",
+        "The opening animation must not push the mascot out of the expanded activity log");
+    assert.equal(finishedMascot.style["--zqs-mascot-size"], "128px");
+    assert.equal(finishedMascot.style.top, "154px");
+    scrollApp.node("ai-activity").open = false;
+    await scrollApp.node("ai-activity").fire("toggle");
+    assert.equal(finishedMascot.style.display, "grid", "Closing the activity log keeps the completion mascot visible");
+    assert.equal(finishedMascot.parentElement.id, "zqs-status-row");
+    await scrollApp.node("chat-reset").click();
+    assert.equal(finishedMascot.style.display, "none", "Reset clears the completion pose");
+
     // Live activity survives window closure and its preference is persisted.
     const activityApp = setup();
     activityApp.open();
@@ -801,11 +1319,13 @@ function previewHTML(doc) {
     const events = [{type:"started",elapsed:0}, {type:"model_call",purpose:"agent",round:1,elapsed:1},
         {type:"tool_call",tool:"search_library",step:1,query:"overfitting evidence",language:"en",elapsed:2},
         {type:"search_results",count:12,elapsed:3}, {type:"model_call",round:2,purpose:"agent",elapsed:4}];
-    activityApp.chatReplies.push({state:"running",phase:"searching",activity:events});
+    activityApp.chatReplies.push({state:"running",phase:"searching",activity:events,
+        usage:{input_tokens:300,output_tokens:20,calls:1,reported_calls:1}});
     activityApp.node("chat-input").value = "Find overfitting evidence";
     const live = activityApp.node("chat-send").click();
     for (let i = 0; i < 5; i++) await flush();
     assert.match(activityApp.node("ai-activity-list").textContent, /Tool-Aufruf.*overfitting evidence.*Ergebnisse erhalten: 12.*Erneute KI-Anfrage/s);
+    assert.match(activityApp.node("ai-activity-usage").textContent, /320 gesamt · 300 Eingabe · 20 Ausgabe/);
     activityApp.node("ai-activity").open = false;
     await activityApp.node("ai-activity").fire("toggle");
     await activityApp.node("close").click();
@@ -819,7 +1339,8 @@ function previewHTML(doc) {
     await activityApp.node("show-ai-activity").fire("change");
     assert.deepEqual(activityApp.settingsWrites.at(-1), {show_ai_activity:false});
     assert.equal(activityApp.node("ai-activity").style.display, "none");
-    activityApp.pending.shift().resolve(response("Finished evidence", {activity:[...events,{type:"complete",elapsed:5}]}));
+    activityApp.pending.shift().resolve(response("Finished evidence", {activity:[...events,{type:"complete",elapsed:5}],
+        usage:{input_tokens:350,output_tokens:50,calls:3,reported_calls:2}}));
     await live;
     await activityApp.node("close").click();
     activityApp.open();
@@ -831,8 +1352,10 @@ function previewHTML(doc) {
     await activityApp.node("show-ai-activity").fire("change");
     activityApp.open(7,"chat");
     assert.match(activityApp.node("ai-activity-list").textContent, /Suche abgeschlossen/);
+    assert.match(activityApp.node("ai-activity-usage").textContent, /400 gesamt · 350 Eingabe · 50 Ausgabe · Gemeldet für 2\/3 Aufrufe/);
     await activityApp.node("chat-reset").click();
     assert.equal(activityApp.node("ai-activity").style.display, "none");
+    assert.equal(activityApp.node("ai-activity-usage").style.display, "none");
     activityApp.context.Zotero.locale = "en-US";
     assert.equal(vm.runInContext('activityLabel({type:"model_call",round:2})', activityApp.context), "Another AI request · 2");
 
@@ -1103,6 +1626,29 @@ function previewHTML(doc) {
             await flush();
             fs.writeFileSync(folder + "/" + tab + ".html",previewHTML(preview.doc));
         }
+    }
+    if (process.env.ZITATLOTSE_RELEASE_PREVIEW) {
+        const folder = process.env.ZITATLOTSE_RELEASE_PREVIEW;
+        fs.mkdirSync(folder, {recursive:true});
+        const demo = setup([7]);
+        demo.context.Zotero.locale = "en-US";
+        demo.context.Zotero.Libraries.getAll = () => [{libraryID:7,name:"Demo library"}];
+        demo.context.Zotero.Libraries.get = () => ({libraryID:7,name:"Demo library"});
+        vm.runInContext('Math.random = () => .8', demo.context);
+        demo.open(7, "chat");
+        await flush();
+        demo.node("chat-input").value = "How do smaller batches affect retrieval?";
+        const lookup = demo.node("chat-send").click();
+        await flush();
+        fs.writeFileSync(folder + "/searching.html",previewHTML(demo.doc));
+        demo.pending.shift().resolve(response("The study compared short and long retrieval windows.", {has_more:false}));
+        await lookup;
+        demo.open(7, "settings");
+        await flush();
+        demo.node("provider").value = "chatgpt";
+        await demo.node("provider").fire("change");
+        await flush();
+        fs.writeFileSync(folder + "/chatgpt.html",previewHTML(demo.doc));
     }
     console.log("Live-KI-Ablauf, Anzeigeeinstellung, Sammlung, Untersammlungen und Abbruch bei Filterwechsel: OK");
     console.log("Fenster erneut öffnen, Verlauf, Entwürfe, Treffer, Bibliotheken, Reset und Neustart: OK");

@@ -12,7 +12,7 @@ The database also contains extracted document text and local file paths. Zitatlo
 
 ## What may be sent to an AI provider
 
-With OpenAI, Anthropic or DeepSeek, your question, generated search queries and retrieved original passages are sent to the selected provider. Single-step search sends a limited selection. Multi-step search may include additional passages and previous tool results in each step's context. Evidence mode may ask the model to assess many retrieved candidates in several groups.
+With a ChatGPT plan, OpenAI, Anthropic or DeepSeek, the selected provider receives your question, generated search queries and retrieved original passages. Single-step search sends a limited selection. Multi-step search may include additional passages and previous tool results in each step's context. Evidence mode may ask the model to assess many retrieved candidates in several groups.
 
 A connection test also uses the selected API. Model catalogs are fetched from the provider. Privacy terms and API costs depend on that provider.
 
@@ -21,6 +21,7 @@ Ollama is accessed as a local HTTP server. Its models must already be installed.
 ## Keys and sessions
 
 - API keys: stored through `keyring` in the operating system's credential store.
+- ChatGPT login opens in the browser. The service encrypts session tokens with Windows DPAPI for the signed-in Windows user. Use **Disconnect** in Connections to remove the local session.
 - Connection settings without keys: local `settings.json`.
 - Search and chat views: held in the Zotero session, separately for each library. Reset or restart Zotero to clear them.
 - Saved quotations and notes: stored persistently in SQLite.

@@ -8,11 +8,11 @@
 - PDFs available locally with extractable text. Zitatlotse does not perform OCR.
 - Disk space for the bundled CPU runtime and selected models.
 - Internet access for the first download of a search model.
-- Optional: Ollama with a model installed, or an API key.
+- Optional AI connection through an eligible ChatGPT plan, an API key or Ollama with a model installed.
 
 ## Standard installation: the XPI only
 
-1. Download **Zitatlotse-0.32.0.xpi** from the [public experimental release](https://github.com/Cuzimnero/zitatlotse/releases/tag/v0.32.0). No GitHub account is required.
+1. Download **Zitatlotse-0.33.1.xpi** from the [public experimental release](https://github.com/Cuzimnero/zitatlotse/releases/tag/v0.33.1).
 2. In Zotero, choose **Tools → Add-ons → Install Add-on From File** and select the XPI.
 3. Restart Zotero. The add-on installs its bundled local runtime in your user profile and starts the search service automatically.
 4. Open the purple button. A progress bar shows setup, checks and startup. If setup fails, choose **Check search service** to retry.
@@ -20,7 +20,7 @@
 
 **No separate Python installation, extra installer script or manual service launch is needed.** The XPI contains Python, CPU libraries and backend code. The runtime is extracted from the installed add-on. Model weights remain separate downloads because of their size and the user's choice of model.
 
-Direct search does not need an AI key. For AI search, choose a provider and model under **Connections**. Ollama itself is an optional external program.
+Direct search requires no AI account. For AI search, choose a provider and model under **Connections**. For **ChatGPT plan**, select **Continue with ChatGPT**, approve plan access in the browser, then pick a model and save the connection. Ollama is installed separately.
 
 ## Updates
 
@@ -49,6 +49,7 @@ The standard installation needs no Windows scheduled task or administrator right
 | Index and saved quotations | `backend\data\quotes.sqlite` |
 | Model cache | `backend\data\models` |
 | Settings without keys | `backend\data\settings.json` |
+| Protected ChatGPT session | `backend\data\chatgpt-accounts.dpapi` |
 | Runtime checks | `runtime-check.log`, `runtime-error.log` |
 | Service log | `backend\data\service.log` |
 

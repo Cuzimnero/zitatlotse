@@ -2,7 +2,7 @@
 
 [Project page](../README.md)
 
-Features in **0.32.0**. See [test status](STATUS.md) for the configurations and workflows covered by testing.
+Features in **0.33.1**. See [test status](STATUS.md) for the configurations and workflows covered by testing.
 
 ## 1. Zotero interface
 
@@ -14,7 +14,8 @@ Features in **0.32.0**. See [test status](STATUS.md) for the configurations and 
 - Opening animation from the sidebar button and a reversed closing animation when clicked again.
 - Close using the top-right X, Escape or the background.
 - Highlighted border around the AI chat area with the purple product theme.
-- Animated progress indicators for search, processing and connections; animated page-turning PDF pages below the question field.
+- Animated progress indicators and a copper robot with book and magnifying-glass animations during search.
+- The optional floating assistant opens a one-line question field on click and the full search on double-click. It shows answers and evidence bars in a speech bubble and can open the matching PDF passage.
 
 ## 2. Process PDFs
 
@@ -102,6 +103,8 @@ The activity view shows technical search events and queries, not private model r
 - Enter a claim rather than an open question.
 - Search for supporting and opposing aspects; use multi-step search when enabled and available.
 - Ask the AI to assess retrieved candidates in groups.
+- Report completed batches and optionally show search duration, average retrieval and API times, and token usage.
+- Configure batch sizes, DeepSeek concurrency and pauses between request groups.
 - Distinguish supporting, opposing and neutral/unclear evidence.
 - Distinguish direct evidence from evidence about a related aspect.
 - Show concise findings and reasons with original quotations and paper references.
@@ -173,12 +176,14 @@ The profiles are comparison candidates, not a ranking that guarantees search qua
 
 ## 13. AI providers and model lists
 
-- Connect **OpenAI**, **Anthropic**, **DeepSeek** or **Ollama**.
+- Connect an eligible **ChatGPT plan**, **OpenAI**, **Anthropic**, **DeepSeek** or **Ollama**.
+- Sign in to ChatGPT through the browser, choose an authorized account and select a model from its plan catalog.
+- The saved connections list shows the ChatGPT plan and OpenAI API key separately, including when another provider is active.
 - Store cloud provider API keys in the operating system's credential store.
-- Suggest a suitable default model identifier when the provider changes.
+- Suggest lower-cost models for new API connections while keeping saved model choices.
 - Fetch and refresh the model list from the selected provider.
 - Select installed Ollama models.
-- If the catalog cannot be retrieved, show suggestions and still allow manual model IDs.
+- If an API key or Ollama catalog cannot be retrieved, show suggestions and allow manual model IDs. The ChatGPT plan uses the authorized model catalog.
 - Save and test the connection; cloud tests call the API and can incur costs.
 - Store agentic search and the activity view independently from the connection.
 - Do not assume every model in a catalog supports the required text or tool features.

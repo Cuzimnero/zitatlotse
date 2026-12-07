@@ -15,6 +15,22 @@ class Response(io.BytesIO):
 
 
 class ProviderTest(unittest.TestCase):
+    def test_auto_falls_back_to_chat_on_invalid_routing_or_when_no_provider_is_selected(self):
+        for provider in ("ollama", "none"):
+            with self.subTest(provider=provider), \
+                    patch.object(server, "get_settings", return_value={"provider":provider}), \
+                    patch.object(server, "call_llm", return_value='{"mode":"unknown"}') as classifier, \
+                    patch.object(server, "_chat_search", return_value={"reply":"Normal search"}) as search:
+                events = []
+                result = server.chat_search({"mode":"auto","library_id":1,"message":"Original question"},
+                                            lambda **event: events.append(event))
+                self.assertEqual(result["reply"], "Normal search")
+                self.assertEqual(search.call_args.args[0]["mode"], "chat")
+                self.assertEqual(search.call_args.args[0]["message"], "Original question")
+                self.assertEqual(classifier.call_count, int(provider == "ollama"))
+                if provider == "ollama":
+                    self.assertEqual(events[-1]["event"]["type"], "routing_fallback")
+
     def test_failed_ai_review_never_displays_unreviewed_broad_candidates(self):
         weak = {"id":1,"title":"Study","page":1,"quote":"Only loosely related material."}
         pages = [{"results":[weak],"search_id":"broad","next_offset":1,"has_more":False,"total_chunks":1},
@@ -189,6 +205,18 @@ class ProviderTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, expected):
                     server.call_llm("test", {"provider": "deepseek", "model": "deepseek-flash"})
 
+    def test_deepseek_evidence_review_uses_larger_output_and_reports_retry_after(self):
+        error = server.urllib.error.HTTPError("https://api.deepseek.com", 429, "rate limited",
+                                             {"Retry-After":"7"}, None)
+        with patch.object(server, "get_key", return_value="dummy-key"), \
+                patch.object(server.urllib.request, "urlopen", side_effect=error) as send:
+            with self.assertRaises(server.ModelRateLimited) as caught:
+                server.call_llm("test", {"provider":"deepseek", "model":"deepseek-v4-pro",
+                                         "_purpose":"evidence_review"})
+        self.assertEqual(caught.exception.retry_after, 7)
+        self.assertEqual(json.loads(send.call_args.args[0].data)["max_tokens"], 32768)
+        self.assertEqual(send.call_args.kwargs["timeout"], 240)
+
     def test_ollama_model_picker_lists_installed_models(self):
         listing = {"models": [{"name": "mistral:latest"}, {"name": "gemma3:4b"}]}
         with patch.object(server.urllib.request, "urlopen",
@@ -219,10 +247,12 @@ class ProviderTest(unittest.TestCase):
             server.list_models({"provider": "ollama", "ollama_url": "https://example.com:11434"})
 
     def test_cloud_model_choices_exist_without_a_key_and_do_not_make_network_requests(self):
-        for provider in ("openai", "anthropic"):
+        for provider in ("openai", "anthropic", "deepseek"):
             with self.subTest(provider=provider), patch.object(server,"get_key",return_value=""), patch.object(server.urllib.request,"urlopen") as send:
                 listing = server.list_models({"provider":provider})
-                self.assertGreaterEqual(len(listing["models"]), 3)
+                self.assertGreaterEqual(len(listing["models"]), 2 if provider == "deepseek" else 3)
+                if provider == "deepseek":
+                    self.assertEqual(listing["models"][0]["id"], "deepseek-flash")
                 self.assertEqual(listing["source"], "suggestions")
                 self.assertEqual(listing["reason"], "no_key")
                 send.assert_not_called()

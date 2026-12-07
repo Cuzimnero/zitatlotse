@@ -4,6 +4,9 @@ import threading
 import time
 import uuid
 
+from search_usage import track_model_usage
+from chatgpt_auth import ChatGPTPlanError
+
 
 class SearchCancelled(Exception):
     pass
@@ -11,7 +14,22 @@ class SearchCancelled(Exception):
 
 EVENT_TYPES = {"started", "model_call", "tool_call", "search_started", "search_results",
                "tool_result", "cache_reused", "retry", "tool_rejected", "fallback",
-               "review_started", "review_batch", "review_complete", "complete", "failed"}
+               "mode_selected", "routing_fallback",
+               "review_started", "review_batch", "review_batch_complete", "review_rate_limited",
+               "review_complete", "complete", "failed"}
+
+
+def retrieve_page(engine, data, progress=None):
+    """Measure the first local retrieval response for each submitted query."""
+    if data.get("search_id"):
+        return engine.search_page(data)
+    started = time.perf_counter()
+    page = engine.search_page(data)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    if progress is not None:
+        progress(retrieval_ms=elapsed_ms)
+        return page
+    return {**page, "rag_timing": {"requests": 1, "average_ms": round(elapsed_ms, 2)}}
 
 
 class SearchJobs:
@@ -28,7 +46,7 @@ class SearchJobs:
         for field in ("query", "language", "tool", "purpose"):
             if isinstance(event.get(field), str):
                 clean[field] = event[field][:500 if field == "query" else 64]
-        for field in ("round", "step", "count", "completed", "total"):
+        for field in ("round", "step", "count", "completed", "total", "retry_after"):
             if type(event.get(field)) is int and event[field] >= 0:
                 clean[field] = event[field]
         job["sequence"] = clean["sequence"]
@@ -51,29 +69,61 @@ class SearchJobs:
             token = self.prefix + "-" + uuid.uuid4().hex
             job = {"library_id": library_id, "collection_id": data.get("collection_id", 0),
                    "state": "running", "phase": "searching", "completed": 0, "total": 0,
-                   "started": now, "touched": now, "activity": [], "sequence": 0}
+                   "started": now, "touched": now, "activity": [], "sequence": 0, "rag_timing": None, "api_timing": None,
+                   "usage": {"input_tokens": 0, "output_tokens": 0, "calls": 0, "reported_calls": 0}}
             self.jobs[token] = job
             self._event(job, {"type": "started"})
             threading.Thread(target=self._run, args=(token, runner), daemon=True).start()
             return {"job_id": token}
 
     def _run(self, token, runner):
+        retrieval_total = 0.0
+        retrieval_count = 0
+        api_total = 0.0
+        api_count = 0
+
         def progress(**changes):
+            nonlocal retrieval_total, retrieval_count
             with self.lock:
                 job = self.jobs[token]
                 if job["state"] == "cancelled":
                     raise SearchCancelled("Suche wurde zurückgesetzt")
                 self._event(job, changes.get("event"))
-                for field in ("phase", "completed", "total"):
+                if "retrieval_ms" in changes:
+                    retrieval_total += changes["retrieval_ms"]
+                    retrieval_count += 1
+                    job["rag_timing"] = {"requests": retrieval_count,
+                                         "average_ms": round(retrieval_total / retrieval_count, 2)}
+                for field in ("phase", "completed", "total", "mode", "review_batches"):
                     if field in changes:
                         job[field] = changes[field]
+
+        def record_usage(counts, api_ms):
+            nonlocal api_total, api_count
+            with self.lock:
+                job = self.jobs.get(token)
+                if not job or job["state"] != "running":
+                    return
+                usage = job["usage"]
+                if api_ms is not None:
+                    api_total += api_ms
+                    api_count += 1
+                    job["api_timing"] = {"requests": api_count, "average_ms": round(api_total / api_count, 2)}
+                usage["calls"] += 1
+                if counts is not None:
+                    usage["input_tokens"] += counts[0]
+                    usage["output_tokens"] += counts[1]
+                    usage["reported_calls"] += 1
+
         try:
-            result = runner(progress)
+            with track_model_usage(record_usage):
+                result = runner(progress)
             with self.lock:
                 job = self.jobs[token]
                 if job["state"] != "cancelled":
                     self._event(job, {"type": "complete", "count": result.get("total_results", len(result.get("results", [])))})
-                    result = {**result, "activity": copy.deepcopy(job["activity"])}
+                    result = {**result, "activity": copy.deepcopy(job["activity"]), "usage": dict(job["usage"]),
+                              "rag_timing": job["rag_timing"], "api_timing": job["api_timing"]}
                     job.update(state="complete", result=result, touched=time.monotonic())
         except Exception as exc:
             with self.lock:
@@ -81,6 +131,8 @@ class SearchJobs:
                 if job["state"] != "cancelled":
                     self._event(job, {"type": "failed"})
                     job.update(state="failed", error=str(exc), touched=time.monotonic())
+                    if isinstance(exc, ChatGPTPlanError):
+                        job["error_code"] = exc.code
 
     def status(self, data, cancel=False):
         with self.lock:

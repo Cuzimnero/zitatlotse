@@ -1,12 +1,21 @@
 const PLUGIN_ID = "quote-search@local.example";
+const ASSISTANT_VISIBILITY_PREF = "extensions.zitatlotse.showSidebarAssistant";
+const SEARCH_TIME_PREF = "extensions.zitatlotse.showSearchTime";
+const RAG_TIME_PREF = "extensions.zitatlotse.showRagTime";
+const API_TIME_PREF = "extensions.zitatlotse.showApiTime";
+const API_PROVIDERS = {openai:"OpenAI", anthropic:"Anthropic", deepseek:"DeepSeek"};
+const CHATGPT_USAGE = "https://chatgpt.com/settings/usage";
+const CHATGPT_LIMIT = "subscription_sharing_usage_limit_exceeded";
+const MASCOT_ACCESS_ATTRIBUTE = "data-zqs-model-access";
 // A local-only port override is useful for isolated test profiles.
 const configuredServicePort = Number(Zotero.Prefs?.get?.("extensions.zitatlotse.localPort", true));
 const SERVICE_PORT = Number.isInteger(configuredServicePort) && configuredServicePort >= 1024 && configuredServicePort <= 65535
     ? configuredServicePort : 8765;
 const BASE = "http://127.0.0.1:" + SERVICE_PORT;
 const MODEL_SUGGESTIONS = {
-    openai: ["gpt-4.1-mini", "gpt-4.1", "gpt-5-mini"],
-    anthropic: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-haiku-4-5-20251001"],
+    openai: ["gpt-6-luna", "gpt-6.2-sol", "gpt-4.1-mini"],
+    anthropic: ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-haiku-4-5-20251001"],
+    deepseek: ["deepseek-flash", "deepseek-v4-pro"],
 };
 const HTML = "http://www.w3.org/1999/xhtml";
 const XUL = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
@@ -32,20 +41,57 @@ let runtimeState = {phase:"checking", percent:0, error:""};
 const runtimeListeners = new Set();
 let lastPanelCloseAt = 0;
 let knownEmbeddingModel = "";
+let mascotModelAccess = "local";
+let activeAIProvider = "none";
 let showAIActivity = true;
 const libraryCollections = new Map();
 // Window-independent, per-library state. Nothing is written to disk: a Zotero
 // restart starts a fresh session. Replacing a state also invalidates pending replies.
 const searchSessions = new Map();
 const searchSessionListeners = new Set();
+const floatingAssistants = new Map();
 const RESULTS_PER_PAGE = 20;
 
 function newSearchSession() {
     return {messages: [], draft: "", hits: null, queries: [], page: null,
         resultPages: {}, totalResults: null, viewPage: 1, showAll: false, reviewed: false, selectedHits: null,
-        pending: false, loadingMore: false, status: "", searchMode: "chat", evidence: null,
-        activity: [], activityExpanded: true, scope: {}, overview: null,
+        pending: false, loadingMore: false, mascot: "book", status: "", searchMode: "auto", evidence: null,
+        activity: [], usage: null, activityExpanded: true, scope: {}, overview: null,
         overviewPending: false, overviewError: "", overviewCategory: "all", overviewPage: 1, overviewToken: 0};
+}
+
+function beginSearch(state) {
+    state.mascot = Math.random() < .5 ? "book" : "lens";
+    state.pending = true;
+    state.searchStartedAt = searchClock();
+    state.searchFinishedAt = null;
+    state.ragTiming = null;
+    state.apiTiming = null;
+}
+
+function searchClock() {
+    return globalThis.performance?.now() ?? Date.now();
+}
+
+function searchTimingLabel(state) {
+    if (state?.searchStartedAt == null) return "";
+    let number = new Intl.NumberFormat(uiLang(), {maximumFractionDigits:1});
+    let labels = [];
+    if (Zotero.Prefs.get(SEARCH_TIME_PREF, true) !== false) {
+        let seconds = Math.max(0, ((state.searchFinishedAt ?? searchClock()) - state.searchStartedAt) / 1000);
+        labels.push(ui("Suchzeit ", "Search time ") + number.format(seconds) + " s");
+    }
+    for (let [pref, timing, label] of [
+        [RAG_TIME_PREF, state.ragTiming, ui("Ø RAG-Antwortzeit", "Avg. RAG response time")],
+        [API_TIME_PREF, state.apiTiming, ui("Ø API-Antwortzeit", "Avg. API response time")],
+    ]) {
+        if (Zotero.Prefs.get(pref, true) === false || !(timing?.requests > 0) || !Number.isFinite(timing.average_ms)) continue;
+        let time = timing.average_ms >= 1000 ? number.format(timing.average_ms / 1000) + " s"
+            : timing.average_ms < 1 ? "< 1 ms" : number.format(timing.average_ms) + " ms";
+        labels.push(label + " " + time + " (" + number.format(timing.requests) +
+            (timing.requests === 1 ? ui(" Anfrage", " request") : ui(" Anfragen", " requests")) + ")");
+    }
+    return labels.join(" · ");
 }
 
 function storeResultsPage(state, data, number = 1) {
@@ -86,8 +132,8 @@ function getSearchSession(libraryID, mode) {
     return searchSessions.get(libraryID)[mode];
 }
 
-function notifySearchSession(libraryID, mode) {
-    for (let listener of searchSessionListeners) listener(Number(libraryID), mode);
+function notifySearchSession(libraryID, mode, progressOnly = false) {
+    for (let listener of searchSessionListeners) listener(Number(libraryID), mode, progressOnly);
 }
 
 function resetSearchSession(libraryID, mode) {
@@ -121,7 +167,7 @@ function confirmEmbeddingChange(label, description = "") {
     return Boolean(win.confirm?.(message));
 }
 
-const DEFAULT_MODELS = {openai:"gpt-4.1-mini",anthropic:"claude-sonnet-5-5",
+const DEFAULT_MODELS = {openai:"gpt-6-luna",anthropic:"claude-haiku-5-5",
     deepseek:"deepseek-flash",ollama:"gemma3:4b"};
 
 function modelForProvider(provider, currentModel, providerChanged = false) {
@@ -207,6 +253,7 @@ async function readServiceHealth() {
         error.status = 409;
         throw error;
     }
+    setMascotModelAccess(health.llm);
     return health;
 }
 
@@ -355,6 +402,15 @@ async function serviceRequest(method, path, options) {
     }
 }
 
+async function getServiceJSON(path) {
+    try {
+        let response = await serviceRequest("GET", path, {timeout:5000});
+        let data = JSON.parse(response.responseText);
+        if (path.split("?")[0] === "/settings") setMascotModelAccess(data.provider);
+        return data;
+    } catch (error) { throw serviceError(error); }
+}
+
 async function request(path, data, options = {}) {
     try {
         let response = await serviceRequest("POST", path, {
@@ -372,8 +428,8 @@ function serviceError(error) {
     let response = error?.xmlhttp?.responseText || error?.responseText;
     if (response) {
         try {
-            let detail = JSON.parse(response).error;
-            if (detail) return new Error(detail);
+            let detail = JSON.parse(response);
+            if (detail.error) return Object.assign(new Error(detail.error), {code:detail.error_code});
         } catch (_) { /* Keep the original Zotero error. */ }
     }
     if (isConnectionFailure(error)) {
@@ -384,9 +440,8 @@ function serviceError(error) {
     return error;
 }
 
-function selectedLibraryID() {
-    let pane = Zotero.getActiveZoteroPane();
-    return pane?.getSelectedLibraryIDs()?.[0] ?? pane?.getSelectedItems()?.[0]?.libraryID;
+function selectedLibraryID(pane = Zotero.getActiveZoteroPane()) {
+    return pane?.getSelectedLibraryIDs?.()?.[0] ?? pane?.getSelectedItems?.()?.[0]?.libraryID;
 }
 
 async function collectionSearchScope(libraryID, collectionID) {
@@ -489,13 +544,135 @@ async function loadDocumentOverview(libraryID, mode, state, question, languageQu
     }
 }
 
+async function submitLibraryQuestion(libraryAtStart, question, {searchMode, searchLanguage, onComplete} = {}) {
+    question = question.trim();
+    let state = getSearchSession(libraryAtStart, "chat");
+    if (!question || state.pending || state.loadingMore) return;
+    let mode = searchMode || state.searchMode;
+    let collectionID = libraryCollections.get(libraryAtStart) || 0;
+    let history = state.messages.slice(-6).map(({role, content}) => ({role, content}));
+    state.messages.push({role:"user",content:question});
+    state.draft = "";
+    beginSearch(state);
+    state.searchLanguage = searchLanguage || "auto";
+    clearDocumentOverview(state);
+    state.hits = null;
+    state.queries = [];
+    state.page = null;
+    state.resultPages = {}
+    state.totalResults = null;
+    state.viewPage = 1;
+    state.showAll = false;
+    state.reviewed = false;
+    state.selectedHits = null;
+    state.agentSteps = [];
+    state.evidence = null;
+    state.jobID = null;
+    state.activity = [];
+    state.usage = null;
+    state.reviewDone = state.reviewTotal = 0;
+    state.reviewBatches = null;
+    state.planLimit = false;
+    state.status = ui("Durchsuche Bibliothek …", "Searching library…");
+    notifySearchSession(libraryAtStart, "chat");
+    try {
+        if (!searchLanguage) {
+            let settings = await getServiceJSON("/settings");
+            if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
+            state.searchLanguage = settings.search_language || "auto";
+        }
+        state.scope = await collectionSearchScope(libraryAtStart, collectionID);
+        if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
+        let payload = {library_id:libraryAtStart,...state.scope,message:question,history,ui_lang:uiLang(),limit:20,
+            mode,search_language:state.searchLanguage};
+        state.jobEndpoint = mode === "evidence" ? "/evidence" : "/chat";
+        let started = await request(state.jobEndpoint + "/start", payload);
+        state.jobID = started.job_id;
+        let jobScope = {library_id:libraryAtStart,collection_id:state.scope.collection_id || 0,job_id:started.job_id};
+        let data;
+        while (true) {
+            if (!isCurrentSearchSession(libraryAtStart, "chat", state)) {
+                request(state.jobEndpoint + "/cancel", jobScope).catch(error => Zotero.logError(error));
+                return;
+            }
+            let job = await request(state.jobEndpoint + "/status", jobScope);
+            if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
+            state.activity = Array.isArray(job.activity) ? job.activity : state.activity;
+            state.usage = job.usage ?? state.usage;
+            state.ragTiming = job.rag_timing ?? state.ragTiming;
+            state.apiTiming = job.api_timing ?? state.apiTiming;
+            state.reviewDone = job.completed || 0;
+            state.reviewTotal = job.total || 0;
+            state.reviewBatches = job.review_batches ?? state.reviewBatches;
+            if (job.state === "complete") { data = job.result; break; }
+            if (job.state === "failed" || job.state === "cancelled") throw Object.assign(
+                new Error(job.error || ui("Suche wurde zurückgesetzt.", "Search was reset.")), {code:job.error_code});
+            if (job.phase === "routing") state.status = ui("KI ordnet die Frage ein …", "AI is classifying the question…");
+            else if (job.phase === "reviewing") state.status = (job.mode || mode) === "evidence"
+                ? ui("Geprüfte Fundstellen: ", "Passages assessed: ") + state.reviewDone + " / " + state.reviewTotal +
+                    (state.reviewBatches ? " · " + state.reviewBatches.completed + " / " + state.reviewBatches.total +
+                        ui(" Pakete geprüft", " batches assessed") : "")
+                : ui("KI wertet Fundstellen aus …", "AI is reviewing passages…");
+            else state.status = ui("Durchsuche Bibliothek …", "Searching library…");
+            notifySearchSession(libraryAtStart, "chat", true);
+            await new Promise(resolve => setTimeout(resolve, 1000));
+        }
+        if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
+        let explanation = data.reply || "";
+        if (!data.used_ai && Object.keys(data.queries || {}).length) explanation += "\n" +
+            (data.ai_configured
+                ? ui("KI derzeit nicht verfügbar: lokale Suche verwendet.",
+                    "AI is currently unavailable: using local search.")
+                : ui("Ohne verbundene KI: lokale mehrsprachige Suche verwendet.",
+                    "No AI connected: using local multilingual search."));
+        if (data.warning) explanation += "\n" + data.warning;
+        state.queries = Object.entries(data.queries || {}).filter(([language]) => language !== "default");
+        state.hits = data.results || [];
+        state.page = {id:data.search_id,next:data.next_offset,hasMore:data.has_more};
+        state.reviewed = data.reviewed === true || state.hits.some(hit => typeof hit.recommended === "boolean");
+        state.selectedHits = Array.isArray(data.selected_results) ? data.selected_results : null;
+        state.agentSteps = data.agent_steps || [];
+        state.activity = Array.isArray(data.activity) ? data.activity : state.activity;
+        state.usage = data.usage ?? state.usage;
+        state.ragTiming = data.rag_timing ?? state.ragTiming;
+        state.apiTiming = data.api_timing ?? state.apiTiming;
+        state.evidence = data.evidence ? {...data.evidence,claim:data.claim || question} : null;
+        state.messages.push({role:"assistant",content:explanation,evidence:state.evidence});
+        storeResultsPage(state, data);
+        let selectedCount = state.selectedHits?.length ?? state.hits.filter(hit => hit.recommended === true).length;
+        state.status = state.reviewed ? selectedCount + ui(" von der KI ausgewählte Zitate", " AI-selected quotes") +
+            " · " + (data.total_results ?? state.hits.length) + ui(" Fundstellen", " passages")
+            : state.hits.length + ui(" Fundstellen aus dieser Bibliothek angezeigt.", " passages shown from this library.");
+        loadDocumentOverview(libraryAtStart, "chat", state, question, documentLanguageQueries(data));
+    } catch (error) {
+        if (isCurrentSearchSession(libraryAtStart, "chat", state)) {
+            state.planLimit = error.code === CHATGPT_LIMIT;
+            let message = state.planLimit ? ui("Das ChatGPT-Nutzungslimit wurde erreicht.", "The ChatGPT usage limit was reached.")
+                : ui("KI-Suche fehlgeschlagen: ", "AI search failed: ") + error.message;
+            state.messages.push({role:"assistant",content:message});
+            state.status = message;
+        }
+    } finally {
+        state.searchFinishedAt = searchClock();
+        state.pending = false;
+        if (isCurrentSearchSession(libraryAtStart, "chat", state)) {
+            if (onComplete) onComplete();
+            else notifySearchSession(libraryAtStart, "chat");
+        }
+    }
+}
+
 function activityLabel(event) {
     switch (event.type) {
         case "started": return ui("Suchanfrage gestartet", "Search request started");
-        case "model_call": return event.purpose === "planning" ? ui("KI formuliert Suchanfragen", "AI is formulating search queries")
+        case "model_call": return event.purpose === "routing" ? ui("KI ordnet die Frage ein", "AI is classifying the question")
+            : event.purpose === "planning" ? ui("KI formuliert Suchanfragen", "AI is formulating search queries")
             : event.purpose === "review" ? ui("KI wertet Fundstellen aus", "AI is reviewing passages")
             : (event.round > 1 ? ui("Erneute KI-Anfrage", "Another AI request") : ui("KI plant die Suche", "AI is planning the search")) +
                 (event.round ? " · " + event.round : "");
+        case "mode_selected": return event.purpose === "evidence" ? ui("Belegsuche gewählt", "Evidence search selected")
+            : ui("KI-Suche gewählt", "AI search selected");
+        case "routing_fallback": return ui("Einordnung nicht verfügbar · KI-Suche verwendet", "Intent unavailable · using AI search");
         case "tool_call": return event.tool === "finish_search" ? ui("Tool-Aufruf: Suche abschließen", "Tool call: finish search")
             : ui("Tool-Aufruf: Bibliothek durchsuchen", "Tool call: search library") + (event.step ? " · " + event.step : "");
         case "search_started": return ui("Suchanfrage ausgeführt", "Search query submitted");
@@ -506,12 +683,29 @@ function activityLabel(event) {
         case "tool_rejected": return ui("Ungültiger Tool-Aufruf abgelehnt", "Invalid tool call rejected");
         case "fallback": return ui("Suche mit Ersatzverfahren fortgesetzt", "Search continued with fallback method");
         case "review_started": return ui("Auswertung der Fundstellen gestartet: ", "Passage review started: ") + event.count;
-        case "review_batch": return ui("KI prüft weitere Belege: ", "AI is assessing more evidence: ") + event.completed + " / " + event.total;
+        case "review_batch": return ui("KI-Anfrage zur Belegprüfung gesendet", "AI evidence review requested") +
+            (event.count ? ui(" · Paket mit ", " · Batch of ") + event.count : "");
+        case "review_batch_complete": return ui("Belegpaket geprüft · ", "Evidence batch assessed · ") +
+            event.completed + " / " + event.total + ui(" Fundstellen", " passages");
+        case "review_rate_limited": return ui("API-Anfragelimit erreicht · Pause ", "API request limit reached · Pausing for ") +
+            event.retry_after + ui(" s · maximal ", " s · up to ") + event.count + ui(" Anfragen gleichzeitig", " concurrent requests");
         case "review_complete": return ui("Auswertung abgeschlossen", "Review complete");
         case "complete": return ui("Suche abgeschlossen", "Search complete");
         case "failed": return ui("Suche fehlgeschlagen", "Search failed");
         default: return "";
     }
+}
+
+function tokenUsageLabel(usage) {
+    if (!usage?.calls) return "";
+    if (!usage.reported_calls) return ui("Tokenverbrauch wurde nicht gemeldet.", "Token usage was not reported.");
+    let number = new Intl.NumberFormat(uiLang());
+    let summary = "Tokens · " + number.format(usage.input_tokens + usage.output_tokens) + ui(" gesamt", " total") +
+        " · " + number.format(usage.input_tokens) + ui(" Eingabe", " input") +
+        " · " + number.format(usage.output_tokens) + ui(" Ausgabe", " output");
+    if (usage.reported_calls < usage.calls) summary += ui(" · Gemeldet für ", " · Reported for ") +
+        usage.reported_calls + "/" + usage.calls + ui(" Aufrufe", " calls");
+    return summary;
 }
 
 function processingKey(item) { return item.libraryID + ":" + item.key; }
@@ -971,25 +1165,34 @@ function citationForHit(hit, styleID) {
     } finally { engine.free(); }
 }
 
-async function openQuoteInPDF(hit, onOpened = () => {}) {
+async function openQuoteInPDF(hit, onOpened = () => {}, canJumpToHighlight) {
     let attachment = Zotero.Items.getByLibraryAndKey(hit.library_id, hit.attachment_key);
     if (!attachment || !attachment.isAttachment()) throw new Error(ui(
         "PDF-Anhang in dieser Bibliothek nicht gefunden.", "PDF attachment not found in this library."));
     let pageIndex = Number(hit.page) - 1;
     if (!Number.isInteger(pageIndex) || pageIndex < 0) throw new Error(ui("Ungültige PDF-Seite.", "Invalid PDF page."));
     let position = hit.position?.pageIndex === pageIndex ? hit.position : null;
+    const locate = async () => {
+        try {
+            // Zotero is authoritative after an attachment/storage directory moved.
+            let pdfPath = await attachment.getFilePathAsync?.();
+            let located = await request("/quote-position", {library_id:hit.library_id,
+                attachment_key:hit.attachment_key,page:hit.page,quote:hit.quote,pdf_path:pdfPath}, {timeout:5000});
+            if (located.position?.pageIndex === pageIndex && located.position?.rects?.length) position = hit.position = located.position;
+        } catch (error) { Zotero.logError?.(error); }
+    };
+    if (canJumpToHighlight) {
+        await locate();
+        if (!canJumpToHighlight()) return;
+        if (!position?.rects?.length) throw new Error(ui(
+            "Die genaue Stelle konnte im PDF nicht markiert werden.",
+            "The exact passage could not be highlighted in the PDF."));
+    }
     let location = position?.rects?.length ? {position} : {pageIndex};
-    // Show the PDF first. Position lookup can wait behind a long local search;
-    // it must never keep the overlay above the reader for up to three minutes.
+    // A manually opened PDF remains usable while its exact position is resolved.
     let reader = await Zotero.Reader.open(attachment.id, location, {openInBackground:false, preventJumpback:true});
     onOpened();
-    try {
-        // Zotero is authoritative after an attachment/storage directory moved.
-        let pdfPath = await attachment.getFilePathAsync?.();
-        let located = await request("/quote-position", {library_id:hit.library_id,
-            attachment_key:hit.attachment_key,page:hit.page,quote:hit.quote,pdf_path:pdfPath}, {timeout:5000});
-        if (located.position?.pageIndex === pageIndex && located.position?.rects?.length) position = hit.position = located.position;
-    } catch (error) { Zotero.logError?.(error); }
+    if (!canJumpToHighlight) await locate();
     location = position?.rects?.length ? {position} : {pageIndex};
     // New or unloaded tabs must finish initialization before spotlight navigation.
     for (let attempt = 0; !reader && attempt < 40; attempt++) {
@@ -1012,6 +1215,148 @@ function element(doc, tag, text) {
     return el;
 }
 
+function evidenceCoverage(balance) {
+    return (balance.found > balance.total
+        ? balance.total + ui(" von ", " of ") + balance.found
+        : String(balance.total)) + ui(" Fundstellen ausgewertet", " passages assessed");
+}
+
+function renderEvidenceDistribution(parent, balance, {compact = false, barID} = {}) {
+    let doc = parent.ownerDocument;
+    let {pro, contra, pro_percent:proPercent, contra_percent:contraPercent} = balance;
+    let partial = compact && balance.found > balance.total;
+    if (!(pro + contra)) {
+        if (!compact) parent.append(element(doc, "p", ui(
+            "Keine eindeutig unterstützenden oder widersprechenden Belege gefunden.",
+            "No clearly supporting or opposing evidence found.")));
+        else if (partial) parent.append(element(doc, "p", evidenceCoverage(balance)));
+        return;
+    }
+    let distribution = element(doc, "div");
+    if (compact) distribution.classList.add("zqs-evidence-distribution-compact");
+    let bar = element(doc, "div");
+    bar.classList.add("zqs-evidence-bar");
+    if (barID) bar.id = barID;
+    let label = "Pro " + proPercent + "% · " + ui("Kontra ", "Contra ") + contraPercent + "%";
+    bar.setAttribute("role", "img");
+    bar.setAttribute("aria-label", label);
+    for (let [stance, percent] of [["pro", proPercent], ["contra", contraPercent]]) {
+        let segment = element(doc, "div");
+        segment.classList.add("zqs-evidence-segment-" + stance);
+        segment.style.width = percent + "%";
+        bar.append(segment);
+    }
+    distribution.append(bar, element(doc, compact ? "small" : "p", compact ? label :
+        "Pro: " + pro + " (" + proPercent + "%) · " + ui("Kontra: ", "Contra: ") + contra + " (" + contraPercent + "%)"));
+    if (compact) {
+        let coverage = element(doc, "small", evidenceCoverage(balance));
+        coverage.style.display = "block";
+        distribution.append(coverage);
+    }
+    parent.append(distribution);
+}
+
+function addMascotImage(parent, layer, asset = "search-mascot.webp") {
+    let image = element(parent.ownerDocument, "img");
+    image.classList.add("zqs-mascot-" + layer);
+    image.setAttribute("src", (pluginRoot || "") + asset);
+    image.setAttribute("alt", "");
+    parent.append(image);
+    return image;
+}
+
+function addMascotCharacter(parent, id) {
+    let character = element(parent.ownerDocument, "span");
+    character.classList.add("zqs-mascot-character");
+    character.setAttribute("aria-hidden", "true");
+    if (id) character.id = id;
+    parent.append(character);
+    return character;
+}
+
+function addMascotArm(character) {
+    let arm = element(character.ownerDocument, "span");
+    arm.classList.add("zqs-mascot-arm");
+    addMascotImage(arm, "hand");
+    character.append(arm);
+    return arm;
+}
+
+function addWavingMascot(parent) {
+    let character = addMascotCharacter(parent);
+    character.classList.add("zqs-mascot-waving");
+    addMascotImage(character, "finished-body");
+    addMascotImage(character, "eyes");
+    addMascotArm(character);
+    return character;
+}
+
+function addReadingMascot(parent, id) {
+    let character = addMascotCharacter(parent, id);
+    character.classList.add("zqs-mascot-reading");
+    const addPart = (container, part) => {
+        let layer = element(container.ownerDocument, "span");
+        layer.classList.add("zqs-mascot-" + part);
+        container.append(layer);
+        return layer;
+    };
+    addMascotImage(character, "reading-body");
+    let head = addPart(character, "reading-head");
+    addMascotImage(head, "reading-face");
+    addMascotImage(head, "eyes");
+    let hold = addPart(character, "book-hold");
+    let book = addPart(hold, "book");
+    for (let side of ["left", "right", "turn"]) {
+        addPart(book, "book-" + side).classList.add("zqs-mascot-book-page");
+    }
+    addPart(book, "book-cover");
+    addMascotImage(hold, "support-hand");
+    addMascotArm(character);
+    addPart(character, "torn-page");
+    addPart(character, "paper-scraps");
+    addPart(character, "paper-ball");
+    return character;
+}
+
+function addLensMascot(parent) {
+    let mascot = addMascotCharacter(parent);
+    mascot.classList.add("zqs-mascot-inspecting");
+    addMascotImage(mascot, "body");
+    addMascotImage(mascot, "eyes");
+    for (let side of ["left", "right"]) addMascotImage(mascot, side + "-leg").classList.add("zqs-mascot-leg");
+    let arm = addMascotArm(mascot);
+    let layer = arm;
+    for (let part of ["lens", "glass", "glass-scene", "glass-eye"]) {
+        let next = element(mascot.ownerDocument, "span");
+        next.classList.add("zqs-mascot-" + part);
+        layer.append(next);
+        layer = next;
+    }
+    addMascotImage(layer, "enlarged-eye");
+    addMascotImage(arm, "grip");
+    return mascot;
+}
+
+function addSearchMascots(parent, readingID) {
+    const mascots = {book: addReadingMascot(parent, readingID), lens: addLensMascot(parent)};
+    return variant => {
+        for (let [name, mascot] of Object.entries(mascots)) mascot.hidden = name !== variant;
+        return mascots[variant] ?? null;
+    };
+}
+
+function setMascotModelAccess(provider) {
+    if (typeof provider !== "string") return;
+    let access = Object.hasOwn(API_PROVIDERS, provider) || provider === "chatgpt" ? "api" : "local";
+    if (mascotModelAccess === access && activeAIProvider === provider) return;
+    activeAIProvider = provider;
+    mascotModelAccess = access;
+    for (let win of Zotero.getMainWindows?.() || []) {
+        win.document.documentElement.setAttribute(MASCOT_ACCESS_ATTRIBUTE, access);
+        win.document.getElementById("zqs-overlay")?.zitatlotseProviderChanged?.();
+    }
+}
+
 function centerButton(button) {
     for (let [property, value] of [["display", "inline-flex"], ["align-items", "center"],
         ["justify-content", "center"], ["text-align", "center"],
@@ -1022,7 +1367,16 @@ function centerButton(button) {
 
 function ensureWindowStyles(doc) {
     if (doc.getElementById("zqs-window-style")) return;
+    doc.documentElement.setAttribute(MASCOT_ACCESS_ATTRIBUTE, mascotModelAccess);
     let style = element(doc, "style", `
+        :root {
+            --zqs-mascot-badge-text:"${ui("Lokal", "Local")}";
+            --zqs-mascot-badge-bg:#b5ed58;--zqs-mascot-badge-ink:#22320f;
+        }
+        :root[data-zqs-model-access="api"] {
+            --zqs-mascot-badge-text:"API";
+            --zqs-mascot-badge-bg:#bce5f8;--zqs-mascot-badge-ink:#16334a;
+        }
         @keyframes zqs-backdrop-enter { from { opacity:0; } to { opacity:1; } }
         @keyframes zqs-backdrop-exit { from { opacity:1; } to { opacity:0; } }
         @keyframes zqs-button-press {
@@ -1031,6 +1385,95 @@ function ensureWindowStyles(doc) {
             72% { transform:scale(1.12); }
         }
         .zqs-button-press { animation:zqs-button-press .36s ease-out; }
+        #zqs-floating-assistant[hidden], .zqs-mini-chat[hidden],
+        .zqs-mini-reply[hidden], .zqs-mini-status:empty, .zqs-mini-reply-timing:empty { display:none; }
+        :root:has(> #zqs-overlay) > #zqs-floating-assistant { visibility:hidden; }
+        #zqs-floating-assistant {
+            --zqs-mascot-size:clamp(104px,22vh,156px);
+            --zqs-assistant-right:clamp(42px,4vw,56px);
+            position:fixed;right:var(--zqs-assistant-right);bottom:clamp(10px,2vw,24px);
+            z-index:2147483645;width:var(--zqs-mascot-size);pointer-events:none;color-scheme:light dark;
+        }
+        /* Zotero fixes ordinary HTML buttons at toolbar height. Reserve the full illustration instead. */
+        #zqs-floating-assistant > .zqs-assistant-launch {
+            appearance:none;position:relative;display:block;box-sizing:border-box;
+            width:100%;height:calc(var(--zqs-mascot-size) + 15px);overflow:hidden;
+            margin:0;padding:0;border:0;border-radius:12px;pointer-events:auto;
+            background:transparent;cursor:pointer;transition:transform .16s ease-out;
+        }
+        .zqs-assistant-launch > * { pointer-events:none; }
+        #zqs-floating-assistant .zqs-mascot-character { position:absolute;top:0;left:0; }
+        .zqs-assistant-launch:hover { transform:translateY(-2px); }
+        #zqs-floating-assistant > .zqs-assistant-launch:focus-visible {
+            outline:2px solid #26d9ff;outline-offset:2px;box-shadow:none;
+        }
+        #zqs-floating-assistant > .zqs-assistant-launch.zqs-assistant-restored-focus {
+            outline:none;box-shadow:none;
+        }
+        .zqs-mini-chat {
+            position:absolute;right:0;bottom:calc(100% + 5px);pointer-events:auto;
+            width:min(190px,calc(100vw - var(--zqs-assistant-right) - 10px));margin:0;
+        }
+        .zqs-mini-status {
+            margin:3px 0 0;padding:2px 4px;
+            background:transparent;color:var(--fill-primary,CanvasText);
+            font:11px/1.35 system-ui;text-align:center;overflow-wrap:anywhere;
+        }
+        .zqs-mini-reply-timing { margin:6px 0 0;font-size:11px;color:var(--fill-secondary,GrayText); }
+        .zqs-mini-chat input {
+            appearance:none;display:block;box-sizing:border-box;width:100%;min-width:0;min-height:28px;padding:3px 7px;
+            border:1px solid var(--fill-quaternary,#8887);border-radius:5px;
+            background:var(--material-background,Canvas);color:var(--fill-primary,CanvasText);
+            box-shadow:0 2px 6px #0001;font:12px system-ui;
+        }
+        .zqs-mini-chat input:focus-visible {
+            outline:1px solid var(--fill-secondary,GrayText);outline-offset:0;
+        }
+        @keyframes zqs-mini-reply-in {
+            from { opacity:0;transform:translateY(9px) scale(.86); }
+            to { opacity:1;transform:none; }
+        }
+        .zqs-mini-reply {
+            --zqs-reply-offset:calc(var(--zqs-mascot-size) * .24);
+            --zqs-reply-tail:calc(var(--zqs-mascot-size) * .29);
+            --zqs-reply-border:var(--fill-quaternary,#8887);
+            position:absolute;right:var(--zqs-reply-offset);bottom:calc(100% + 11px);
+            width:min(340px,calc(100vw - var(--zqs-assistant-right) - var(--zqs-reply-offset) - 10px));
+            box-sizing:border-box;padding:10px 34px 10px 12px;pointer-events:auto;
+            border:1px solid var(--zqs-reply-border);border-radius:11px;
+            background:var(--material-background,Canvas);color:var(--fill-primary,CanvasText);
+            box-shadow:0 3px 14px #0002;font:12px/1.5 system-ui;
+            transform-origin:calc(100% - var(--zqs-reply-tail)) 100%;
+            animation:zqs-mini-reply-in .28s cubic-bezier(.16,1,.3,1) both;
+        }
+        .zqs-mini-chat:not([hidden]) ~ .zqs-mini-reply { bottom:calc(100% + 44px); }
+        .zqs-mini-reply::after {
+            content:"";position:absolute;bottom:-6px;right:calc(var(--zqs-reply-tail) - 5px);
+            width:10px;height:10px;background:inherit;pointer-events:none;
+            border:solid var(--zqs-reply-border);border-width:0 1px 1px 0;transform:rotate(45deg);
+        }
+        .zqs-mini-reply-text {
+            max-height:min(184px,25vh);overflow-y:auto;overscroll-behavior:contain;
+            margin:0;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;
+        }
+        .zqs-evidence-bar {
+            display:flex;width:100%;height:28px;overflow:hidden;border-radius:8px;margin:12px 0;
+        }
+        .zqs-evidence-segment-pro { background:#168450; }
+        .zqs-evidence-segment-contra { background:#cf3c48; }
+        .zqs-evidence-distribution-compact { margin-top:8px;line-height:1.35;white-space:normal; }
+        .zqs-evidence-distribution-compact .zqs-evidence-bar { height:10px;margin:0 0 4px; }
+        #zqs-floating-assistant .zqs-mini-reply-close {
+            appearance:none;position:absolute;top:5px;right:5px;display:grid;place-items:center;
+            box-sizing:border-box;width:24px;height:24px;padding:0;border:0;border-radius:4px;
+            background:transparent;color:inherit;cursor:pointer;font:16px/1 system-ui;
+        }
+        #zqs-floating-assistant .zqs-mini-reply-close:hover { background:var(--fill-quinary,#8882); }
+        @media (prefers-reduced-motion:reduce) {
+            #zqs-floating-assistant > .zqs-assistant-launch { transition:none; }
+            .zqs-assistant-launch:hover { transform:none; }
+            .zqs-mini-reply { animation:none; }
+        }
         item-pane-sidenav .btn[data-l10n-id="zitatfinder-sidenav"],
         item-pane-sidenav .btn[data-pane="quote-search-section"],
         item-pane-sidenav .btn[data-pane$="-quote-search-section"],
@@ -1080,10 +1523,422 @@ function ensureWindowStyles(doc) {
             background-size:28px 28px;
             box-shadow:0 0 9px #26d9ff66;
         }
-        #zqs-overlay .zqs-turning-page {
-            border-color:#26d9ff;background:repeating-linear-gradient(to bottom,#273955 0,#273955 9px,#54718e 9px,#54718e 11px);
+        /* Cushion the first footfall and start recovering as soon as both feet are down. */
+        @keyframes zqs-mascot-hop {
+            0%, 20%, 85%, 100% { transform:translate(0,0); }
+            23% { transform:translate(0,0) scale(1.055,.94); }
+            28%, 72% { transform:translate(calc(var(--zqs-mascot-hop-distance) / 2),var(--zqs-mascot-hop-height)); }
+            32% { transform:translateX(var(--zqs-mascot-hop-distance)) scale(1.04,.95); }
+            34.4% { transform:translateX(var(--zqs-mascot-hop-distance)) scale(1.07,.91); }
+            41%, 64% { transform:translateX(var(--zqs-mascot-hop-distance)); }
+            67% { transform:translateX(var(--zqs-mascot-hop-distance)) scale(1.055,.94); }
+            76% { transform:translate(0,0) scale(1.04,.95); }
+            78.4% { transform:translate(0,0) scale(1.07,.91); }
         }
-        @media (prefers-reduced-motion:reduce) { #zqs-overlay button { transition:none; } }
+        @keyframes zqs-mascot-contact-shadow {
+            0%, 23%, 78.4%, 100% { transform:translateX(0) scale(1);opacity:.7; }
+            28%, 72% {
+                transform:translateX(calc(var(--zqs-mascot-hop-distance) / 2)) scale(.72);opacity:.32;
+            }
+            32% { transform:translateX(var(--zqs-mascot-hop-distance)) scale(.9);opacity:.55; }
+            34.4%, 67% { transform:translateX(var(--zqs-mascot-hop-distance)) scale(1);opacity:.7; }
+            76% { transform:translateX(0) scale(.9);opacity:.55; }
+        }
+        @keyframes zqs-mascot-leg-spring {
+            0%, 20%, 41%, 64%, 85%, 100% { transform:none;transform-origin:var(--zqs-mascot-sole); }
+            23%, 67% {
+                transform:skewX(calc(8deg * var(--zqs-mascot-leg-direction))) scaleY(.94);
+                transform-origin:var(--zqs-mascot-sole);
+            }
+            28%, 72% {
+                transform:rotate(calc(13deg * var(--zqs-mascot-leg-direction))) scaleY(.8);
+                transform-origin:var(--zqs-mascot-hip);
+            }
+            31%, 75% { transform:scaleY(1.02);transform-origin:var(--zqs-mascot-hip); }
+            32% {
+                transform:translateY(var(--zqs-mascot-landing-right))
+                    skewX(calc(8deg * var(--zqs-mascot-leg-direction))) scaleY(.95);
+                transform-origin:var(--zqs-mascot-sole);
+            }
+            76% {
+                transform:translateY(var(--zqs-mascot-landing-left))
+                    skewX(calc(8deg * var(--zqs-mascot-leg-direction))) scaleY(.95);
+                transform-origin:var(--zqs-mascot-sole);
+            }
+            34.4%, 78.4% {
+                transform:skewX(calc(12deg * var(--zqs-mascot-leg-direction))) scaleY(.91);
+                transform-origin:var(--zqs-mascot-sole);
+            }
+        }
+        @keyframes zqs-mascot-gesture {
+            0%, 100% { transform:rotate(0); }
+            10%, 21%, 92%, 96% { transform:rotate(calc(15deg * var(--zqs-mascot-turn-direction))); }
+            15% { transform:rotate(calc(-8deg * var(--zqs-mascot-turn-direction))); }
+            29% { transform:rotate(calc(6deg * var(--zqs-mascot-turn-direction))); }
+            42%, 78% { transform:rotate(calc(-22deg * var(--zqs-mascot-turn-direction))); }
+            61% { transform:rotate(calc(-21deg * var(--zqs-mascot-turn-direction))); }
+        }
+        @keyframes zqs-mascot-bring-lens {
+            0%, 23%, 98%, 100% { opacity:0; }
+            29%, 92% { opacity:1; }
+        }
+        @keyframes zqs-mascot-scan {
+            from { background-position:50% 0; }
+            to { background-position:50% 100%; }
+        }
+        @keyframes zqs-mascot-finished-wave {
+            0%, 6%, 35%, 100% { transform:rotate(0); }
+            12%, 24% { transform:rotate(17deg); }
+            18%, 30% { transform:rotate(-8deg); }
+        }
+        @keyframes zqs-mascot-blink {
+            0%, 57%, 66%, 100% { transform:scaleY(1); }
+            60%, 62% { transform:scaleY(.08); }
+        }
+        /* The two page turns, tear, crumple and toss share the same timeline. */
+        @keyframes zqs-mascot-turn-page {
+            0%, 2%, 17%, 19%, 34%, 100% { opacity:0; }
+            2%, 19% { transform:perspective(160px) rotateY(0deg) rotateX(-76deg); }
+            4%, 21% { opacity:1;transform:perspective(160px) rotateY(-12deg) rotateX(-49deg); }
+            9%, 26% { opacity:1;transform:perspective(160px) rotateY(-73deg) rotateX(-8deg); }
+            15%, 32% { opacity:1;transform:perspective(160px) rotateY(-163deg) rotateX(-38deg); }
+            17%, 34% { transform:perspective(160px) rotateY(-180deg) rotateX(-76deg); }
+        }
+        @keyframes zqs-mascot-reading-hand {
+            0%, 17%, 34%, 100% { transform:rotate(-125deg); }
+            4%, 21% { transform:rotate(-110deg); }
+            9%, 26% { transform:rotate(-91deg); }
+            14%, 31% { transform:rotate(-111deg); }
+            38% { transform:rotate(-132deg); }
+            42% { transform:rotate(-121deg); }
+            45% { transform:rotate(-130deg); }
+            50% { transform:rotate(-72deg); }
+            55% { transform:rotate(-85deg); }
+            60% { transform:rotate(-59deg); }
+            65% { transform:rotate(-64deg); }
+            70% { transform:rotate(-43deg); }
+            74% { transform:rotate(37deg); }
+            79% { transform:rotate(47deg); }
+            94% { transform:rotate(-125deg); }
+        }
+        @keyframes zqs-mascot-book-tug {
+            0%, 37%, 51%, 100% { transform:rotate(-4deg); }
+            43% { transform:rotate(-1deg) translateY(-1.3%); }
+            47% { transform:rotate(-7deg) translateY(1.2%); }
+        }
+        @keyframes zqs-mascot-read {
+            0%, 17%, 34%, 100% { transform:translateY(.7%) rotate(-1.5deg) scale(1.015,.93); }
+            9%, 26%, 43% { transform:translateY(1.3%) rotate(-3.5deg) scale(1.025,.90); }
+            50%, 62% { transform:rotate(2deg) scale(1,.96); }
+            75%, 85% { transform:rotate(4deg); }
+        }
+        @keyframes zqs-mascot-tear-sheet {
+            0%, 36%, 65%, 100% { opacity:0; }
+            36%, 39% { transform:translate(0,0) rotate(-13deg) scale(1,.72); }
+            39%, 48%, 54%, 59%, 62% { opacity:1; }
+            44% { transform:translate(4%,-12%) rotate(-24deg) scale(1,.91); }
+            49% { transform:translate(23%,-75%) rotate(9deg) scale(1,1); }
+            54% { transform:translate(14%,-63%) rotate(-4deg) scale(.86,.7); }
+            59% { transform:translate(45%,-72%) rotate(21deg) scale(.67,.46); }
+            62%, 65% { transform:translate(52%,-65%) rotate(-11deg) scale(.39,.22); }
+        }
+        @keyframes zqs-mascot-scraps {
+            0%, 45%, 60%, 100% { opacity:0;transform:translate(0,0) rotate(-20deg); }
+            47% { opacity:.9; }
+            60% { transform:translate(120%,-70%) rotate(100deg); }
+        }
+        @keyframes zqs-mascot-toss-ball {
+            0%, 60% { opacity:0;transform:translate(0,0) rotate(-14deg) scale(.65); }
+            64% { opacity:1;transform:translate(0,0) rotate(-14deg) scale(1); }
+            69% { transform:translate(17%,4%) rotate(-23deg); }
+            73% { transform:translate(105%,-56%) rotate(62deg); }
+            78% { transform:translate(calc(var(--zqs-paper-flight) * .44),-148%) rotate(172deg); }
+            84% { transform:translate(calc(var(--zqs-paper-flight) * .72),-168%) rotate(287deg); }
+            92%, 100% { opacity:1;transform:translate(var(--zqs-paper-flight),65%) rotate(476deg); }
+        }
+        .zqs-mascot-stage {
+            --zqs-mascot-size:clamp(132px,38vh,176px);
+            --zqs-mascot-ground-depth:calc(var(--zqs-mascot-size) * .112);
+            display:grid;place-items:center;position:relative;
+            width:min(100%,360px);margin:6px auto 4px;padding:10px 0 var(--zqs-mascot-ground-depth);
+        }
+        #zqs-search-visual .zqs-mascot-stage { overflow:hidden; }
+        .zqs-mascot-meadow {
+            position:absolute;bottom:0;left:50%;width:min(100%,var(--zqs-mascot-size));
+            height:auto;translate:-50% 0;
+        }
+        .zqs-mascot-stage::after {
+            content:"";position:absolute;z-index:1;left:50%;
+            bottom:calc(var(--zqs-mascot-ground-depth) - var(--zqs-mascot-size) * .028);
+            width:calc(var(--zqs-mascot-size) * .48);height:calc(var(--zqs-mascot-size) * .065);
+            translate:-50% 0;border-radius:50%;opacity:.7;
+            background:radial-gradient(ellipse,#24461ecc 20%,transparent 72%);
+        }
+        #zqs-status-row { position:relative;margin:14px 0 5px; }
+        #zqs-status-row.zqs-status-with-mascot { --zqs-status-padding:50px; }
+        #zqs-ai-activity { position:relative; }
+        #zqs-completion-mascot {
+            --zqs-mascot-size:128px;
+            position:absolute;right:30px;top:50%;translate:0 -50%;
+            width:var(--zqs-mascot-size);padding-top:0;margin:0;pointer-events:none;
+        }
+        .zqs-mascot-waving .zqs-mascot-arm {
+            animation:zqs-mascot-finished-wave 4.2s ease-in-out infinite;
+        }
+        .zqs-mascot-character {
+            --zqs-mascot-left-eye:36.4% 41.5%;
+            --zqs-mascot-right-eye:56.8% 41.5%;
+            --zqs-mascot-elbow:78% 61%;
+            --zqs-mascot-arm-cut:100% 36%,76% 36%,76% 56%,74% 59.4%,76.6% 60.8%,79.5% 61.6%,100% 61.6%;
+            position:relative;z-index:2;width:var(--zqs-mascot-size);max-width:100%;aspect-ratio:1;
+        }
+        .zqs-mascot-character[hidden] { display:none; }
+        .zqs-mascot-character::before {
+            content:var(--zqs-mascot-badge-text);position:absolute;z-index:2;left:48%;top:70.1%;
+            width:16%;height:6%;transform:translate(-50%,-50%);border-radius:999px;
+            display:grid;place-items:center;box-sizing:border-box;
+            background:var(--zqs-mascot-badge-bg);color:var(--zqs-mascot-badge-ink);
+            box-shadow:inset 0 0 0 1px #28371469;
+            font:800 calc(var(--zqs-mascot-size) * .047)/1 system-ui;
+        }
+        .zqs-mascot-character img {
+            position:absolute;inset:0;display:block;width:100%;height:100%;
+        }
+        .zqs-mascot-finished-body {
+            z-index:1;clip-path:polygon(0 0,100% 0,var(--zqs-mascot-arm-cut),100% 100%,0 100%);
+        }
+        .zqs-mascot-arm {
+            position:absolute;inset:0;z-index:3;transform-origin:var(--zqs-mascot-elbow);
+        }
+        .zqs-mascot-hand {
+            clip-path:polygon(76% 36%,100% 36%,100% 61.6%,80% 62.3%,
+                76.1% 61.1%,74% 59.4%,76% 56%);
+        }
+        /* Cover the fixed eyes so the eye layer can look around and blink. */
+        .zqs-mascot-character:not(.zqs-mascot-reading)::after, .zqs-mascot-reading-head::after {
+            content:"";position:absolute;inset:0;z-index:1;
+            background:radial-gradient(ellipse 6.5% 7.9% at var(--zqs-mascot-left-eye),#1a120f 83%,transparent),
+                radial-gradient(ellipse 6.5% 7.9% at var(--zqs-mascot-right-eye),#1a120f 83%,transparent);
+        }
+        .zqs-mascot-eyes {
+            z-index:2;transform-origin:50% 41.5%;
+            mask-image:radial-gradient(ellipse 5.6% 7% at var(--zqs-mascot-left-eye),#000 85%,transparent),
+                radial-gradient(ellipse 5.6% 7% at var(--zqs-mascot-right-eye),#000 85%,transparent);
+            translate:var(--zqs-mascot-gaze-x,0px) var(--zqs-mascot-gaze-y,0px);
+            transition:translate .16s ease-out;animation:zqs-mascot-blink 3.2s ease-in-out infinite;
+        }
+        #zqs-completion-mascot .zqs-mascot-eyes { animation-delay:-1.35s; }
+        .zqs-mascot-inspecting, .zqs-mascot-stage {
+            --zqs-mascot-cycle:5.4s;
+            --zqs-mascot-hop-cycle:var(--zqs-mascot-cycle);
+            --zqs-mascot-hop-distance:calc(var(--zqs-mascot-size) * .068);
+            --zqs-mascot-hop-height:calc(var(--zqs-mascot-size) * -.08);
+        }
+        .zqs-mascot-inspecting {
+            --zqs-mascot-leg-cut:66% 100%,66% 82%,59.5% 82%,51.5% 84%,45.4% 84%,36% 82%,32.7% 84%,28.5% 100%,0 100%;
+            --zqs-mascot-lens-left:54.65;
+            --zqs-mascot-lens-top:23.98;
+            --zqs-mascot-lens-width:22;
+            --zqs-mascot-lens-rim:clamp(2px,calc(var(--zqs-mascot-size) * .018),3px);
+            transform-origin:50% 98%;
+            animation:zqs-mascot-hop var(--zqs-mascot-hop-cycle) ease-in-out infinite;
+        }
+        #zqs-floating-assistant .zqs-mascot-inspecting {
+            --zqs-mascot-hop-height:calc(var(--zqs-mascot-size) * -.045);
+            --zqs-mascot-hop-distance:calc(var(--zqs-mascot-size) * .05);
+        }
+        .zqs-mascot-stage:has(> .zqs-mascot-inspecting:not([hidden]))::after {
+            animation:zqs-mascot-contact-shadow var(--zqs-mascot-hop-cycle) ease-in-out infinite;
+        }
+        .zqs-mascot-inspecting .zqs-mascot-arm {
+            --zqs-mascot-turn-direction:1;
+            animation:zqs-mascot-gesture var(--zqs-mascot-cycle) ease-in-out infinite;
+        }
+        .zqs-mascot-body {
+            z-index:1;clip-path:polygon(0 0,100% 0,var(--zqs-mascot-arm-cut),100% 100%,var(--zqs-mascot-leg-cut));
+        }
+        .zqs-mascot-leg {
+            animation:zqs-mascot-leg-spring var(--zqs-mascot-hop-cycle) ease-in-out infinite;
+        }
+        .zqs-mascot-left-leg {
+            --zqs-mascot-leg-direction:1;
+            --zqs-mascot-landing-right:-5px;
+            --zqs-mascot-landing-left:0px;
+            --zqs-mascot-sole:39% 98%;
+            --zqs-mascot-hip:40.5% 82%;
+            clip-path:polygon(35.5% 79%,47.6% 81%,47.6% 100%,28.5% 100%,32.7% 84%);
+        }
+        .zqs-mascot-right-leg {
+            --zqs-mascot-leg-direction:-1;
+            --zqs-mascot-landing-right:0px;
+            --zqs-mascot-landing-left:-5px;
+            --zqs-mascot-sole:56.8% 98%;
+            --zqs-mascot-hip:55% 82%;
+            clip-path:polygon(47.6% 81%,51.5% 80.6%,59.5% 79%,66% 79%,66% 100%,47.6% 100%);
+        }
+        /* The thumb and palm cover the end of the handle, with the other fingers behind it. */
+        .zqs-mascot-grip {
+            clip-path:polygon(76% 42%,79.3% 41.7%,81.4% 43.5%,82.6% 45.2%,
+                86.8% 46%,88% 49.2%,84.5% 52.2%,77% 49.5%);
+        }
+        .zqs-mascot-lens {
+            position:absolute;left:calc(var(--zqs-mascot-lens-left) * 1%);
+            top:calc(var(--zqs-mascot-lens-top) * 1%);width:calc(var(--zqs-mascot-lens-width) * 1%);
+            aspect-ratio:1;border-radius:50%;
+            box-sizing:border-box;border:var(--zqs-mascot-lens-rim) solid #dc9a66;outline:1px solid #704027;
+            background:#e9ffad26;box-shadow:inset 0 0 8px #f4ffc34a,0 2px 6px #0f141f55;
+            animation:zqs-mascot-bring-lens var(--zqs-mascot-cycle) ease-in-out infinite;
+        }
+        .zqs-mascot-lens::before {
+            content:"";position:absolute;inset:1px;z-index:1;border-radius:50%;
+            background:linear-gradient(180deg,#efffc300 34%,#efffc355 49%,#efffc300 61%);
+            background-size:100% 240%;animation:zqs-mascot-scan 1.1s ease-in-out infinite alternate;
+        }
+        .zqs-mascot-lens::after {
+            content:"";position:absolute;left:89%;top:79%;width:24%;height:78%;
+            box-sizing:border-box;border:1px solid #e8bc88;border-radius:3px 3px 5px 5px;
+            transform:rotate(-60deg);transform-origin:top;
+            background:linear-gradient(180deg,#d6975b 0 17%,#443024 17% 83%,#c88a50 83%);
+            box-shadow:1px 2px 3px #130e0bb3;
+        }
+        .zqs-mascot-glass {
+            position:absolute;inset:calc(-1 * var(--zqs-mascot-lens-rim));
+            clip-path:circle(calc(50% - var(--zqs-mascot-lens-rim)));
+        }
+        /* Counter-rotate around the elbow to keep the magnified eye fixed under the moving lens. */
+        .zqs-mascot-glass-scene {
+            --zqs-mascot-turn-direction:-1;
+            position:absolute;left:calc(-100% * var(--zqs-mascot-lens-left) / var(--zqs-mascot-lens-width));
+            top:calc(-100% * var(--zqs-mascot-lens-top) / var(--zqs-mascot-lens-width));
+            width:calc(100% * 100 / var(--zqs-mascot-lens-width));aspect-ratio:1;
+            transform-origin:var(--zqs-mascot-elbow);
+            animation:zqs-mascot-gesture var(--zqs-mascot-cycle) ease-in-out infinite;
+        }
+        .zqs-mascot-glass-scene::before {
+            content:"";position:absolute;inset:0;
+            background:radial-gradient(ellipse 6.7% 8.5% at var(--zqs-mascot-right-eye),#1a120f 83%,transparent);
+            translate:var(--zqs-mascot-gaze-x,0px) var(--zqs-mascot-gaze-y,0px);
+            transition:translate .16s ease-out;
+        }
+        .zqs-mascot-glass-eye {
+            position:absolute;inset:0;transform-origin:var(--zqs-mascot-right-eye);
+            translate:var(--zqs-mascot-gaze-x,0px) var(--zqs-mascot-gaze-y,0px);
+            transition:translate .16s ease-out;animation:zqs-mascot-blink 3.2s ease-in-out infinite;
+        }
+        .zqs-mascot-enlarged-eye {
+            transform-origin:var(--zqs-mascot-right-eye);
+            transform:scale(1.16);
+            mask-image:radial-gradient(ellipse 5.6% 7% at var(--zqs-mascot-right-eye),#000 85%,transparent);
+        }
+        .zqs-mascot-reading {
+            --zqs-reading-cycle:4.8s;
+            --zqs-paper-flight:180px;
+            --zqs-mascot-gaze-y:calc(var(--zqs-mascot-size) * .024);
+            --zqs-mascot-support-cut:28% 90%,29% 83%,32.6% 79%,32.6% 74.5%,26% 72%;
+        }
+        #zqs-floating-assistant .zqs-mascot-reading {
+            --zqs-paper-flight:calc(var(--zqs-mascot-size) * .51);
+        }
+        .zqs-mascot-reading-body {
+            z-index:1;clip-path:polygon(0 61.2%,100% 61.2%,100% 100%,0 100%,
+                0 90%,var(--zqs-mascot-support-cut),0 72%);
+        }
+        .zqs-mascot-reading-head {
+            position:absolute;z-index:2;inset:0;transform-origin:47% 61.2%;
+            transform:translateY(.7%) rotate(-1.5deg) scale(1.015,.93);
+            animation:zqs-mascot-read var(--zqs-reading-cycle) ease-in-out infinite;
+        }
+        .zqs-mascot-reading-face {
+            z-index:1;clip-path:polygon(0 0,100% 0,100% 36%,76% 36%,76% 56%,74% 59.4%,76% 61.2%,0 61.2%);
+        }
+        .zqs-mascot-book-hold {
+            position:absolute;z-index:3;inset:0;transform-origin:48% 74%;
+            transform:rotate(-4deg);
+            animation:zqs-mascot-book-tug var(--zqs-reading-cycle) ease-out infinite;
+        }
+        .zqs-mascot-support-hand {
+            z-index:5;clip-path:polygon(0 90%,var(--zqs-mascot-support-cut),0 72%);
+            transform-origin:28.8% 74.5%;transform:rotate(-43deg);
+        }
+        .zqs-mascot-reading .zqs-mascot-arm {
+            z-index:6;transform:rotate(-125deg);
+            animation:zqs-mascot-reading-hand var(--zqs-reading-cycle) ease-in-out infinite;
+        }
+        .zqs-mascot-book {
+            position:absolute;z-index:4;left:24%;top:59%;width:50%;height:25%;
+            filter:drop-shadow(0 2px 2px #24170d66);
+        }
+        /* From the front we see the hardback and page edges. The page turns behind the cover. */
+        .zqs-mascot-book-cover {
+            position:absolute;inset:0;z-index:2;
+        }
+        .zqs-mascot-book-cover::before, .zqs-mascot-book-cover::after {
+            content:"";position:absolute;top:32%;width:50.5%;height:57%;
+            border-radius:4% 5% 7% 4%;
+            box-shadow:inset 0 0 0 1px #593625,inset 0 0 0 2px #cf986d80;
+        }
+        .zqs-mascot-book-cover::before {
+            left:0;transform:skewY(14deg);
+            background:linear-gradient(110deg,#9b6449,#794a35 77%,#482b20);
+        }
+        .zqs-mascot-book-cover::after {
+            right:0;transform:skewY(-14deg);
+            background:linear-gradient(105deg,#603c2b,#a6704e 24%,#8d583f 72%,#6b4230);
+        }
+        .zqs-mascot-book-page {
+            position:absolute;top:19%;width:48%;height:23%;border-radius:11% 11% 0 0;
+            background:repeating-linear-gradient(180deg,#f8e7bf 0 2px,#d8bb8d 2px 3px);
+            box-shadow:inset 0 1px #fff3d4;
+        }
+        .zqs-mascot-book-left {
+            left:2%;transform:skewY(13deg);
+        }
+        .zqs-mascot-book-right {
+            right:2%;transform:skewY(-13deg);
+        }
+        .zqs-mascot-book-turn {
+            right:3%;top:-12%;width:47%;height:52%;opacity:0;
+            transform-origin:0 100%;
+            background:linear-gradient(90deg,#c59f70,#f4e0b5 16%,#fff5dc 40%,#f2dcb2);
+            animation:zqs-mascot-turn-page var(--zqs-reading-cycle) ease-in-out infinite;
+        }
+        .zqs-mascot-torn-page {
+            position:absolute;z-index:5;left:55%;top:51%;width:17%;height:24%;opacity:0;
+            background:linear-gradient(115deg,#c9ad84,#fff5db 36%,#edcea0);
+            clip-path:polygon(0 2%,92% 0,100% 12%,96% 98%,9% 100%,11% 85%,0 79%,9% 62%,1% 56%,8% 44%,0 30%);
+            animation:zqs-mascot-tear-sheet var(--zqs-reading-cycle) ease-in-out infinite;
+        }
+        .zqs-mascot-torn-page::after {
+            content:"";position:absolute;inset:20% 14% 25%;border-radius:12%;
+            background:repeating-linear-gradient(180deg,#9b765b8c 0 1px,transparent 1px 27%);
+        }
+        .zqs-mascot-paper-scraps {
+            position:absolute;z-index:7;left:65%;top:53%;width:9%;height:10%;opacity:0;
+            animation:zqs-mascot-scraps var(--zqs-reading-cycle) ease-out infinite;
+        }
+        .zqs-mascot-paper-scraps::before, .zqs-mascot-paper-scraps::after {
+            content:"";position:absolute;width:37%;height:30%;background:#ffe9ba;
+            clip-path:polygon(0 40%,100% 0,79% 100%);
+        }
+        .zqs-mascot-paper-scraps::after { right:0;bottom:0;transform:rotate(44deg); }
+        .zqs-mascot-paper-ball {
+            position:absolute;z-index:7;left:66%;top:42%;width:12%;aspect-ratio:1;opacity:0;
+            background:conic-gradient(from 13deg at 49% 44%,#e0c397,#fff2d6 13%,#a68b6a 24%,
+                #f8e1b8 31%,#f5e8cb 43%,#aa9072 49%,#efd4ab 61%,#ffeed0 69%,#af936e 79%,#f6dfb4 86%,#e0c397);
+            clip-path:polygon(7% 25%,23% 18%,31% 4%,52% 12%,68% 3%,88% 21%,86% 38%,100% 54%,
+                92% 77%,73% 80%,56% 98%,36% 89%,18% 92%,8% 73%,13% 56%,1% 43%);
+            animation:zqs-mascot-toss-ball var(--zqs-reading-cycle) linear infinite;
+        }
+        @media (prefers-reduced-motion:reduce) {
+            #zqs-overlay button { transition:none; }
+            .zqs-mascot-character .zqs-mascot-eyes, .zqs-mascot-character::after,
+            .zqs-mascot-reading-head::after { display:none; }
+            .zqs-mascot-character:not(.zqs-mascot-reading) .zqs-mascot-arm, .zqs-mascot-leg { display:none; }
+            .zqs-mascot-body, .zqs-mascot-finished-body { clip-path:none; }
+            .zqs-mascot-inspecting, .zqs-mascot-stage:has(> .zqs-mascot-inspecting:not([hidden]))::after { animation:none; }
+            .zqs-mascot-reading .zqs-mascot-arm, .zqs-mascot-reading-head, .zqs-mascot-book-hold, .zqs-mascot-book-turn,
+            .zqs-mascot-torn-page, .zqs-mascot-paper-scraps, .zqs-mascot-paper-ball { animation:none; }
+        }
         @media (max-width:700px) {
             #zqs-overlay { padding:0!important; }
             #zqs-shell {
@@ -1167,22 +2022,13 @@ function makeProgress(parent) {
         let style = element(doc, "style", `
             @keyframes zqs-slide { from { transform:translateX(-120%); } to { transform:translateX(300%); } }
             @keyframes zqs-stripes { to { background-position:20px 0; } }
-            @keyframes zqs-page-turn {
-                0%,16% { transform:rotateY(0deg) translateX(0); opacity:1; }
-                50%,65% { transform:rotateY(-76deg) translateX(12px); opacity:.45; }
-                95%,100% { transform:rotateY(0deg) translateX(0); opacity:1; }
-            }
-            .zqs-page-stack { position:relative;width:66px;height:64px;margin:0 auto 5px;perspective:220px; }
-            .zqs-turning-page { position:absolute;top:5px;width:43px;height:54px;box-sizing:border-box;
-                border:1px solid #8061d1;border-radius:3px;background:repeating-linear-gradient(
-                to bottom,#fff 0,#fff 9px,#e4ddf4 9px,#e4ddf4 11px);box-shadow:0 2px 5px #35205a33;
-                transform-origin:left center;animation:zqs-page-turn 1.8s ease-in-out infinite; }
             @media (prefers-reduced-motion:reduce) {
-                .zqs-turning-page,.zqs-progress-fill { animation:none!important; }
+                .zqs-progress-fill { animation:none!important; }
             }
             .zqs-progress-fill { background:repeating-linear-gradient(45deg,#5b36bf 0,#5b36bf 10px,#8061d1 10px,#8061d1 20px);
                 background-size:28px 28px;animation:zqs-stripes .65s linear infinite;transition:width .25s ease; }
             .zqs-progress-indeterminate { width:35%!important;animation:zqs-slide 1.2s ease-in-out infinite,zqs-stripes .65s linear infinite; }
+            .zqs-progress-static { animation:none;transition:none; }
         `);
         style.id = "zqs-progress-style";
         doc.documentElement.append(style);
@@ -1199,6 +2045,7 @@ function makeProgress(parent) {
     return {
         start(total) {
             track.style.display = "block";
+            fill.classList.remove("zqs-progress-static");
             fill.classList.toggle("zqs-progress-indeterminate", !(total > 0));
             fill.style.width = total > 0 ? "0%" : "35%";
             if (total > 0) {
@@ -1209,11 +2056,13 @@ function makeProgress(parent) {
                 track.removeAttribute("aria-valuenow");
             }
         },
-        update(done, total) {
+        update(done, total, animate = true) {
             if (!(total > 0)) return this.start();
             track.style.display = "block";
             fill.classList.remove("zqs-progress-indeterminate");
-            fill.style.width = Math.min(100, Math.round(100 * done / total)) + "%";
+            fill.classList.toggle("zqs-progress-static", !animate);
+            let percent = 100 * Math.min(done, total) / total;
+            fill.style.width = (animate ? Math.round(percent) : percent) + "%";
             track.setAttribute("aria-valuemin", "0");
             track.setAttribute("aria-valuemax", String(total));
             track.setAttribute("aria-valuenow", String(Math.min(done, total)));
@@ -1268,14 +2117,17 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         add(parent, "label", label, "display:block;margin:14px 0 5px;font-weight:700;");
         return add(parent, inputTag, undefined, inputStyle, id);
     };
+    const overlayPadding = "clamp(8px,2vw,20px)";
+    const panelMaxHeight = "calc(100vh - 2 * " + overlayPadding + ")";
     overlay = add(doc.documentElement, "div", undefined,
-        "position:fixed;inset:0;box-sizing:border-box;z-index:2147483647;background:#080e1dcc;backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;overflow:auto;padding:clamp(8px,2vw,20px);", "zqs-overlay");
+        "position:fixed;inset:0;box-sizing:border-box;z-index:2147483647;background:#080e1dcc;backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;overflow:hidden;padding:" + overlayPadding + ";", "zqs-overlay");
+    floatingAssistants.get(win)?.onMenuOpened();
     overlay.zitatlotseLaunchButton = launchButton;
     if (launchButton) overlay.style.pointerEvents = "none";
     let shell = add(overlay, "div", undefined,
-        "position:relative;box-sizing:border-box;width:min(850px,100%);max-width:100%;max-height:calc(100vh - 16px);min-width:0;min-height:0;flex:none;pointer-events:auto;", "zqs-shell");
+        "position:relative;box-sizing:border-box;width:min(850px,100%);max-width:100%;max-height:" + panelMaxHeight + ";min-width:0;min-height:0;flex:none;pointer-events:auto;", "zqs-shell");
     let panel = add(shell, "div", undefined,
-        "box-sizing:border-box;width:100%;max-height:calc(100vh - 16px);min-width:0;min-height:0;overflow:auto;background:var(--zqs-bg);border-radius:10px;box-shadow:0 14px 50px #0006;font:14px system-ui;color:var(--zqs-text);", "zqs-panel");
+        "box-sizing:border-box;width:100%;max-height:" + panelMaxHeight + ";min-width:0;min-height:0;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;background:var(--zqs-bg);border-radius:10px;box-shadow:0 14px 50px #0006;font:14px system-ui;color:var(--zqs-text);", "zqs-panel");
     let header = add(panel, "div", undefined,
         "position:sticky;top:0;z-index:2;display:flex;min-width:0;align-items:center;justify-content:space-between;gap:12px;background:var(--zqs-header);color:var(--zqs-text);padding:16px clamp(10px,2vw,20px);", "zqs-header");
     let brand = add(header, "div", undefined,
@@ -1307,11 +2159,16 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     close.append(closeIcon);
     const closePanel = () => {
         if (overlay.zitatlotseClosing) return;
+        resetMascotGaze();
+        activityResizeObserver?.disconnect();
+        win.removeEventListener?.("resize", placeCompletionMascot);
         clearTimeout(embeddingTimer);
+        win.clearTimeout(searchTimingTimer);
         searchSessionListeners.delete(onSessionChange);
         runtimeListeners.delete(onRuntimeChange);
         doc.removeEventListener("pointerdown", outsidePress, true);
         dismissSearchWindow(doc, overlay, escapeHandler, shell, true);
+        floatingAssistants.get(win)?.onMenuClosed();
     };
     overlay.zitatlotseClose = closePanel;
     // Firefox renders HTML select choices in a native popup outside the shell.
@@ -1400,23 +2257,58 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     let indexState = add(main, "p", ui("Indexstand wird geladen …", "Loading index status…"),
         "color:var(--zqs-muted);");
     let indexStatusProgress = makeProgress(main);
-    let status = add(main, "p", ui("Bereit", "Ready"),
-        "padding:10px;border-radius:6px;background:var(--zqs-inset);white-space:normal;margin-bottom:5px;");
-    let searchVisual = add(main, "div", undefined, "display:none;padding:2px 10px 12px;");
-    let pageStack = add(searchVisual, "div", undefined, undefined);
-    pageStack.classList.add("zqs-page-stack");
-    pageStack.setAttribute("aria-hidden", "true");
-    for (let index = 0; index < 3; index++) {
-        let page = add(pageStack, "div", index === 2 ? "PDF" : "", undefined);
-        page.classList.add("zqs-turning-page");
-        page.style.left = (index * 7) + "px";
-        page.style.animationDelay = (-index * 0.6) + "s";
-        page.style.fontSize = "9px";
-        page.style.fontWeight = "700";
-        page.style.color = "var(--zqs-cyan)";
-        page.style.padding = "3px";
-    }
+    let statusRow = add(main, "div", undefined, undefined, "zqs-status-row");
+    let status = add(statusRow, "p", ui("Bereit", "Ready"),
+        "padding:10px;padding-inline-end:var(--zqs-status-padding,10px);border-radius:6px;background:var(--zqs-inset);white-space:normal;margin:0;");
+    let searchTiming = add(main, "p", "",
+        "display:none;margin:5px 0 8px;padding:0 10px;color:var(--zqs-muted);font:12px/1.5 system-ui;font-variant-numeric:tabular-nums;",
+        "zqs-search-timing");
+    let searchTimingTimer;
+    let searchVisual = add(main, "div", undefined, "display:none;padding:2px 10px 12px;pointer-events:none;", "zqs-search-visual");
+    let mascotStage = add(searchVisual, "div");
+    mascotStage.classList.add("zqs-mascot-stage");
+    mascotStage.setAttribute("aria-hidden", "true");
+    addMascotImage(mascotStage, "meadow", "search-meadow.webp");
+    const showSearchMascot = addSearchMascots(mascotStage, "zqs-search-mascot");
+    let mascot = showSearchMascot();
+    let completionMascot = add(statusRow, "div", undefined, "display:none;", "zqs-completion-mascot");
+    completionMascot.classList.add("zqs-mascot-stage");
+    completionMascot.setAttribute("aria-hidden", "true");
+    addMascotImage(completionMascot, "meadow", "search-meadow.webp");
+    addWavingMascot(completionMascot);
     let searchProgress = makeProgress(searchVisual);
+    let mascotPointer = null;
+    let mascotGazeTimer = null;
+    let reducedMotion = win.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const resetMascotGaze = () => {
+        mascotPointer = null;
+        if (mascotGazeTimer === null) return;
+        win.clearTimeout(mascotGazeTimer);
+        mascotGazeTimer = null;
+        mascot.style.removeProperty("--zqs-mascot-gaze-x");
+        mascot.style.removeProperty("--zqs-mascot-gaze-y");
+    };
+    const updateMascotGaze = () => {
+        if (reducedMotion?.matches) {
+            resetMascotGaze();
+            return;
+        }
+        let {left, top, width, height} = mascot.getBoundingClientRect();
+        let reading = mascot.classList.contains("zqs-mascot-reading");
+        let dx = Math.max(-3, Math.min(3, (mascotPointer.x - left - width / 2) / 18));
+        let dy = Math.max(-1, Math.min(1, (mascotPointer.y - top - height * .42) / 30));
+        if (reading) dy += height * .024;
+        mascot.style.setProperty("--zqs-mascot-gaze-x", dx.toFixed(2) + "px");
+        mascot.style.setProperty("--zqs-mascot-gaze-y", dy.toFixed(2) + "px");
+        // Keep tracking the pointer while the pose moves.
+        mascotGazeTimer = win.setTimeout(updateMascotGaze, 80);
+    };
+    panel.addEventListener("pointermove", event => {
+        if (event.pointerType !== "mouse" || !mascot || reducedMotion?.matches) return;
+        mascotPointer = {x:event.clientX, y:event.clientY};
+        if (mascotGazeTimer === null) updateMascotGaze();
+    }, {passive:true});
+    panel.addEventListener("pointerleave", resetMascotGaze);
     let chatPanel = add(main, "section");
     let chatCard = add(chatPanel, "div", undefined, cardStyle +
         "border:1px solid var(--zqs-cyan);border-radius:10px;box-shadow:0 0 0 3px #26d9ff0a,0 6px 24px #050d1e40;", "zqs-chat-card");
@@ -1435,21 +2327,30 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     let chatActions = add(chatCard, "div", undefined, rowStyle);
     let chatMode = add(chatActions, "select", undefined, inputStyle + "width:auto;max-width:100%;", "zqs-chat-mode");
     chatMode.setAttribute("aria-label", ui("Suchmodus", "Search mode"));
-    for (let [value, label] of [["chat", ui("KI-Suche", "AI search")], ["evidence", ui("Belege suchen", "Find evidence")]]) {
+    for (let [value, label] of [["auto", ui("Automatisch", "Automatic")],
+        ["chat", ui("KI-Suche", "AI search")], ["evidence", ui("Belege suchen", "Find evidence")]]) {
         let option = add(chatMode, "option", label);
         option.value = value;
     }
     let chatSend = add(chatActions, "button", ui("Frage senden", "Send question"), primaryStyle, "zqs-chat-send");
     let chatManage = add(chatActions, "button", ui("PDFs verarbeiten", "Process PDFs"), buttonStyle);
     let chatReset = add(chatActions, "button", ui("Chat zurücksetzen", "Reset chat"), buttonStyle, "zqs-chat-reset");
+    let chatPlan = add(chatCard, "div", undefined, rowStyle + "display:none;", "zqs-chat-plan");
+    let chatPlanText = add(chatPlan, "span", ui("ChatGPT-Abo wird verwendet", "Using ChatGPT plan"));
+    let chatPlanUsage = add(chatPlan, "button", ui("Nutzung verwalten", "Manage usage"), buttonStyle);
+    chatPlanUsage.addEventListener("click", () => Zotero.launchURL(CHATGPT_USAGE));
     add(chatCard, "small", ui("Der Verlauf bleibt bis zum Zurücksetzen oder Zotero-Neustart erhalten.",
         "History stays until you reset it or restart Zotero."), "display:block;color:var(--zqs-muted);");
     let activityPanel = add(chatPanel, "details", undefined, cardStyle + "display:none;", "zqs-ai-activity");
     let activitySummary = add(activityPanel, "summary", "", "cursor:pointer;font-weight:700;line-height:1.5;", "zqs-ai-activity-summary");
+    let activityUsage = add(activityPanel, "p", "",
+        "display:none;margin:8px 0 0;color:var(--zqs-muted);font-size:12px;line-height:1.45;", "zqs-ai-activity-usage");
     let activityList = add(activityPanel, "ol", undefined, "max-height:200px;overflow:auto;padding-left:24px;margin:12px 0 0;", "zqs-ai-activity-list");
     activityPanel.addEventListener("toggle", () => {
         getSearchSession(currentLibraryID, "chat").activityExpanded = activityPanel.open;
+        placeCompletionMascot();
     });
+    activityList.addEventListener("scroll", () => placeCompletionMascot(), {passive:true});
     let chatOverview = add(chatPanel, "div", undefined, cardStyle + "display:none;", "zqs-chat-relevance");
     let chatFilterRow = add(chatPanel, "label", undefined,
         "display:none;align-items:center;gap:9px;margin:16px 0 4px;cursor:pointer;", "zqs-chat-filter-row");
@@ -1493,15 +2394,45 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     let savedProgress = makeProgress(savedCard);
     let savedResults = add(savedPanel, "div", undefined, cardStyle);
     let settingsPanel = add(main, "section");
+    let connectionsCard = add(settingsPanel, "div", undefined, cardStyle);
+    add(connectionsCard, "strong", ui("Hinterlegte Verbindungen", "Saved connections"), "font-size:17px;");
+    let connectionList = add(connectionsCard, "ul", undefined,
+        "list-style:none;padding:0;margin:6px 0 0;", "zqs-connection-list");
+    connectionList.setAttribute("role", "list");
     let settingsCard = add(settingsPanel, "div", undefined, cardStyle);
     let provider = field(settingsCard, ui("Anbieter für die Auswahl der Fundstellen",
         "Provider for selecting passages"), "select", "zqs-provider");
     for (let [value, label] of [["none", ui("Kein LLM – lokale Suche", "No LLM – local search")],
-        ["openai", "OpenAI"], ["anthropic", "Anthropic"], ["deepseek", "DeepSeek"],
+        ["openai", ui("OpenAI (API-Schlüssel)", "OpenAI (API key)")],
+        ["chatgpt", ui("ChatGPT-Abo", "ChatGPT plan")], ["anthropic", "Anthropic"], ["deepseek", "DeepSeek"],
         ["ollama", ui("Ollama (lokal)", "Ollama (local)")]]) {
         let option = add(provider, "option", label);
         option.value = value;
     }
+    let chatGPTBox = add(settingsCard, "div", undefined, "display:none;", "zqs-chatgpt-connection");
+    add(chatGPTBox, "p", ui("Nutze das Kontingent eines berechtigten ChatGPT-Abos für KI-Anfragen in Zitatlotse.",
+        "Use the allowance of an eligible ChatGPT plan for AI requests in Zitatlotse."),
+        "margin:8px 0;color:var(--zqs-muted);");
+    let chatGPTChoice = field(chatGPTBox, ui("ChatGPT-Konto", "ChatGPT account"), "select", "zqs-chatgpt-account");
+    chatGPTChoice.setAttribute("aria-label", ui("ChatGPT-Konto", "ChatGPT account"));
+    let chatGPTButtons = add(chatGPTBox, "div", undefined, rowStyle);
+    let chatGPTSignIn = add(chatGPTButtons, "button", ui("Mit ChatGPT fortfahren", "Continue with ChatGPT"),
+        buttonStyle + "background:#101010;color:#fff;", "zqs-chatgpt-sign-in");
+    let chatGPTDisconnect = add(chatGPTButtons, "button", ui("Abmelden", "Sign out"),
+        buttonStyle, "zqs-chatgpt-disconnect");
+    let chatGPTManage = add(chatGPTButtons, "button", ui("Nutzung verwalten", "Manage usage"), buttonStyle);
+    chatGPTManage.addEventListener("click", () => Zotero.launchURL(CHATGPT_USAGE));
+    let chatGPTStatus = add(chatGPTBox, "small", "", "display:block;color:var(--zqs-muted);", "zqs-chatgpt-status");
+    chatGPTStatus.setAttribute("role", "status");
+    let chatGPTWelcome = add(chatGPTBox, "div", undefined, "display:none;padding:10px;background:var(--zqs-inset);border-radius:8px;");
+    add(chatGPTWelcome, "p", ui("Berechtigte KI-Anfragen können dein ChatGPT-Kontingent nutzen. Deine Limits kannst du in den ChatGPT-Einstellungen verwalten.",
+        "Eligible AI requests can use your ChatGPT allowance. Manage your limits in ChatGPT settings."), "margin:0 0 8px;");
+    add(chatGPTWelcome, "button", ui("Verstanden", "Got it"), buttonStyle).addEventListener("click",
+        () => { chatGPTWelcome.style.display = "none"; });
+    let chatGPTProgress = makeProgress(chatGPTBox);
+    let chatGPTConnection = {active:"", accounts:[]};
+    let chatGPTAccountRevision = 0;
+    let chatGPTSignInBusy = false;
     let model = field(settingsCard, ui("Modell", "Model"), "input", "zqs-llm-model");
     model.setAttribute("autocomplete", "off");
     let modelChoices = field(settingsCard, ui("Modell auswählen", "Choose a model"), "select", "zqs-llm-model-options");
@@ -1513,20 +2444,21 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     let apiKey = field(keyBox, ui("API-Schlüssel", "API key"), "input", "zqs-api-key");
     apiKey.setAttribute("type", "password");
     apiKey.setAttribute("autocomplete", "off");
-    let keyState = add(keyBox, "small", ui("Noch kein Schlüssel gespeichert.", "No key saved yet."),
-        "color:var(--zqs-muted);");
+    let keyState = add(keyBox, "small", "", "color:var(--zqs-muted);", "zqs-key-state");
     let ollamaBox = add(settingsCard, "div");
     let ollamaURL = field(ollamaBox, ui("Lokale Ollama-Adresse", "Local Ollama address"), "input");
     ollamaURL.value = "http://127.0.0.1:11434";
     add(ollamaBox, "small", ui("Ollama muss laufen und das Modell installiert sein.",
         "Ollama must be running and the model installed."), "color:var(--zqs-muted);");
     let settingsActions = add(settingsCard, "div", undefined, rowStyle);
-    let save = add(settingsActions, "button", ui("Verbindung speichern", "Save connection"), primaryStyle);
+    let save = add(settingsActions, "button", ui("Verbindung speichern", "Save connection"), primaryStyle, "zqs-save-connection");
     let test = add(settingsActions, "button", ui("Verbindung testen", "Test connection"), buttonStyle);
     let settingsProgress = makeProgress(settingsCard);
+    let connectionDetails = {api_keys:{}, ollama:null};
+    let savedProvider = "none";
     add(settingsCard, "small", ui(
-        "Bei einer Cloud-Suche werden die Frage und gefundene Textstellen an den gewählten Anbieter gesendet: bis zu 20 Stellen pro Chat-Auswertung, bei Pro/Kontra alle gefundenen Stellen in Paketen. Planung, Auswertung und weitere Suchrunden verursachen API-Anfragen. Ein Verbindungstest kann eine kleine Anfrage abrechnen.",
-        "Cloud search sends the question and retrieved passages to the selected provider: up to 20 per chat review, and all retrieved passages in batches for evidence assessment. Planning, review and follow-up searches use API requests. A connection test may incur a small charge."),
+        "Bei einer Cloud-Suche erhält der gewählte Anbieter die Frage und ausgewählte Fundstellen. Die Belegsuche sendet die zu prüfenden Stellen in Paketen. Planung, Auswertung und weitere Suchrunden verursachen API-Anfragen. Ein Verbindungstest kann eine kleine Anfrage abrechnen.",
+        "Cloud search sends the question and selected passages to the provider. Evidence search sends passages for review in batches. Planning, review and follow-up searches use API requests. A connection test may incur a small charge."),
         "color:var(--zqs-muted);");
     let preferencesPanel = add(main, "section");
     let preferencesCard = add(preferencesPanel, "div", undefined, cardStyle);
@@ -1574,10 +2506,48 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     optimizedChoice.disabled = true;
     add(optimizedLabel, "span", ui("Beschleunigung testen", "Try search acceleration"));
     add(speedCard, "p", ui(
-        "Zeigt erste Treffer nach höchstens 40 Kandidaten im normalen Modus. Weitere Kandidaten können Sie danach prüfen lassen. KI-Suche: zunächst Planung und Antwort, zusätzliche Suchrunden nur bei fehlenden Belegen (höchstens 5 KI-Aufrufe). Pro/Kontra prüft weiterhin alle Funde in größeren Paketen. Ausschalten stellt den bisherigen Ablauf wieder her.",
-        "Shows initial results after at most 40 candidates in normal mode. You can then check remaining candidates. AI search starts with planning and an answer; extra searches run only when evidence is missing (at most 5 AI calls). Evidence mode still reviews every match in larger batches. Turn off to restore the previous workflow."),
+        "Zeigt erste Treffer nach höchstens 40 Kandidaten im normalen Modus. Weitere Kandidaten können Sie danach prüfen lassen. Die KI-Suche startet mit Planung und Antwort und sucht bei fehlenden Belegen weiter (höchstens 5 KI-Aufrufe).",
+        "Shows initial results after at most 40 candidates in normal mode. You can then check remaining candidates. AI search starts with planning and an answer and searches again if evidence is missing (at most 5 AI calls)."),
         "line-height:1.5;color:var(--zqs-muted);", "zqs-latency-hint");
     let optimizedProgress = makeProgress(speedCard);
+    let evidenceCard = add(preferencesPanel, "div", undefined, cardStyle);
+    add(evidenceCard, "strong", ui("Belegsuche", "Evidence search"), "font-size:17px;");
+    const evidenceNumbers = [
+        {key:"evidence_batch_size", id:"zqs-evidence-batch-size", min:0, max:Number.MAX_SAFE_INTEGER, savedValue:16,
+            label:ui("Fundstellen pro KI-Anfrage", "Passages per AI request"),
+            hint:ui("Standard sind bis zu 16 Fundstellen je Anfrage. Bei 0 wählt Zitatlotse automatisch bis zu 16 für DeepSeek, 32 für OpenAI und Anthropic sowie 8 für Ollama. Lange Texte können kleinere Pakete erfordern.",
+                "The default is up to 16 passages per request. With 0, Zitatlotse automatically uses up to 16 for DeepSeek, 32 for OpenAI and Anthropic, and 8 for Ollama. Long passages may require smaller batches."),
+            invalid:ui("Bitte eine ganze Zahl ab 0 eingeben.", "Enter a whole number of 0 or greater.")},
+        {key:"evidence_deepseek_concurrency", id:"zqs-evidence-deepseek-concurrency", min:1, max:128, savedValue:32,
+            label:ui("Gleichzeitige DeepSeek-Anfragen", "Concurrent DeepSeek requests"),
+            hint:ui("1 bis 128 gleichzeitige Anfragen für die Belegprüfung mit DeepSeek. Standard sind 32.",
+                "1 to 128 concurrent requests for DeepSeek evidence review. The default is 32."),
+            invalid:ui("Bitte eine ganze Zahl von 1 bis 128 eingeben.", "Enter a whole number from 1 to 128.")},
+        {key:"evidence_deepseek_burst_size", id:"zqs-evidence-deepseek-burst-size", min:1, max:128, savedValue:16,
+            label:ui("DeepSeek-Anfragen bis zur nächsten Pause", "DeepSeek requests before the next pause"),
+            hint:ui("Standardmäßig wartet Zitatlotse nach jeweils 16 neu gestarteten Anfragen. Laufende Anfragen werden weiter bearbeitet.",
+                "By default, Zitatlotse pauses after starting 16 requests. Requests already in flight continue."),
+            invalid:ui("Bitte eine ganze Zahl von 1 bis 128 eingeben.", "Enter a whole number from 1 to 128.")},
+        {key:"evidence_deepseek_pause", id:"zqs-evidence-deepseek-pause", min:0, max:30, savedValue:1,
+            label:ui("Pause zwischen DeepSeek-Anfrageblöcken (Sekunden)", "Pause between DeepSeek request groups (seconds)"),
+            hint:ui("Standard ist 1 Sekunde. 0 schaltet die festen Pausen ab. Bei einem Anfragelimit wartet Zitatlotse automatisch.",
+                "The default is 1 second. Set 0 to disable scheduled pauses. Zitatlotse backs off automatically after a rate limit."),
+            invalid:ui("Bitte eine ganze Zahl von 0 bis 30 eingeben.", "Enter a whole number from 0 to 30.")},
+    ];
+    const validEvidenceNumber = (setting, value) =>
+        Number.isSafeInteger(value) && value >= setting.min && value <= setting.max;
+    for (let setting of evidenceNumbers) {
+        let input = setting.input = field(evidenceCard, setting.label, "input", setting.id);
+        input.setAttribute("aria-label", setting.label);
+        input.setAttribute("type", "number");
+        input.setAttribute("min", String(setting.min));
+        input.setAttribute("max", String(setting.max));
+        input.setAttribute("step", "1");
+        input.value = String(setting.savedValue);
+        input.disabled = true;
+        add(evidenceCard, "small", setting.hint, "display:block;color:var(--zqs-muted);line-height:1.5;");
+    }
+    let evidenceProgress = makeProgress(evidenceCard);
     let agentCard = add(preferencesPanel, "div", undefined, cardStyle);
     add(agentCard, "strong", ui("Mehrstufige KI-Suche", "Multi-step AI search"), "font-size:17px;");
     let agentLabel = add(agentCard, "label", undefined, rowStyle + "cursor:pointer;");
@@ -1608,6 +2578,36 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     add(activitySettingLabel, "span", ui("KI-Ablauf anzeigen", "Show AI activity"));
     add(activityCard, "p", ui("Zeigt während der KI- und Belegsuche Suchanfragen, Tool-Aufrufe, erhaltene Ergebnisse und die Auswertung. Änderungen werden sofort gespeichert.",
         "Shows queries, tool calls, received results and review progress during AI and evidence searches. Changes are saved immediately."), "line-height:1.5;color:var(--zqs-muted);");
+    let timingCard = add(preferencesPanel, "div", undefined, cardStyle);
+    add(timingCard, "strong", ui("Zeitanzeigen", "Timing displays"), "font-size:17px;");
+    for (let [pref, id, label] of [
+        [SEARCH_TIME_PREF, "zqs-show-search-time", ui("Suchzeit anzeigen", "Show search time")],
+        [RAG_TIME_PREF, "zqs-show-rag-time", ui("Durchschnittliche RAG-Antwortzeit anzeigen", "Show average RAG response time")],
+        [API_TIME_PREF, "zqs-show-api-time", ui("Durchschnittliche API-Antwortzeit anzeigen", "Show average API response time")],
+    ]) {
+        let row = add(timingCard, "label", undefined, rowStyle + "cursor:pointer;");
+        let checkbox = add(row, "input", undefined,
+            "appearance:auto;width:18px;height:18px;margin:0;accent-color:var(--zqs-cyan);", id);
+        checkbox.setAttribute("type", "checkbox");
+        checkbox.checked = Zotero.Prefs.get(pref, true) !== false;
+        add(row, "span", label);
+        checkbox.addEventListener("change", () => Zotero.Prefs.set(pref, checkbox.checked, true));
+    }
+    add(timingCard, "p", ui(
+        "Die Suchzeit läuft vom Absenden bis zum Ergebnis. Die RAG-Antwortzeit misst die erste Antwort des lokalen Suchdienstes je Anfrage. Die API-Antwortzeit mittelt die Dauer vollständig empfangener Antworten von Cloud-Modellen, auch wenn Anfragen parallel laufen.",
+        "Search time runs from submission to the result. RAG response time measures the local search service’s first response per query. API response time averages fully received responses from cloud models, including concurrent requests."),
+        "margin-bottom:0;line-height:1.5;color:var(--zqs-muted);");
+    let mascotCard = add(preferencesPanel, "div", undefined, cardStyle);
+    let mascotLabel = add(mascotCard, "label", undefined, rowStyle + "cursor:pointer;");
+    let showSidebarAssistant = add(mascotLabel, "input", undefined,
+        "appearance:auto;width:18px;height:18px;margin:0;accent-color:var(--zqs-cyan);", "zqs-sidebar-assistant-enabled");
+    showSidebarAssistant.setAttribute("type", "checkbox");
+    showSidebarAssistant.checked = Zotero.Prefs.get(ASSISTANT_VISIBILITY_PREF, true) !== false;
+    add(mascotLabel, "span", ui("Roboter im Zotero-Fenster anzeigen", "Show robot in the Zotero window"));
+    showSidebarAssistant.addEventListener("change", () => {
+        Zotero.Prefs.set(ASSISTANT_VISIBILITY_PREF, showSidebarAssistant.checked, true);
+        for (let assistant of floatingAssistants.values()) assistant.updateVisibility();
+    });
     let embeddingCard = add(preferencesPanel, "div", undefined, cardStyle);
     add(embeddingCard, "strong", ui("Lokales Embedding-Modell", "Local embedding model"), "font-size:17px;");
     let embeddingChoice = field(embeddingCard, ui("Modell für Dokumente und Suchanfragen", "Model for documents and queries"), "select", "zqs-embedding-model");
@@ -1781,9 +2781,9 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         let isConnections = name === "settings";
         let isPreferences = name === "preferences";
         let isSaved = name === "saved";
-        if (isChat) chatCard.after(status, searchVisual);
-        else if (name === "search") searchCard.after(status, searchVisual);
-        else main.append(status, searchVisual);
+        if (isChat) chatCard.after(statusRow, searchTiming, searchVisual);
+        else if (name === "search") searchCard.after(statusRow, searchTiming, searchVisual);
+        else main.append(statusRow, searchTiming, searchVisual);
         chatPanel.style.display = isChat ? "block" : "none";
         searchPanel.style.display = name === "search" ? "block" : "none";
         savedPanel.style.display = isSaved ? "block" : "none";
@@ -1803,24 +2803,91 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         if (isSaved) loadSaved();
         if (isPreferences) { loadSearchSettings(); loadEmbeddingModels(); }
     };
+    const updateCredentialStatus = () => {
+        let stored = connectionDetails.api_keys[provider.value] === true;
+        keyState.textContent = stored ? ui("Schlüssel im System gespeichert.", "Key saved in the system.")
+            : ui("Noch kein Schlüssel gespeichert.", "No key saved yet.");
+        apiKey.setAttribute("placeholder", stored ? ui("Neuen Schlüssel eingeben", "Enter a replacement key") : "");
+    };
+    const renderChatGPTAccounts = (connection, selection = connection.active) => {
+        chatGPTConnection = connection;
+        chatGPTAccountRevision++;
+        chatGPTChoice.replaceChildren();
+        add(chatGPTChoice, "option", ui("Weiteres Konto verbinden", "Connect another account")).value = "";
+        for (let account of connection.accounts) add(chatGPTChoice, "option", account.label).value = account.id;
+        let account = connection.accounts.find(item => item.id === selection);
+        chatGPTChoice.value = account?.id || "";
+        chatGPTDisconnect.disabled = chatGPTSignInBusy || !account?.connected;
+        chatGPTChoice.disabled = chatGPTSignInBusy;
+        chatGPTStatus.textContent = account?.plan_enabled
+            ? ui("ChatGPT-Kontingent freigegeben.", "ChatGPT plan usage enabled.")
+            : account?.connected ? ui("ChatGPT-Kontingent freigeben, um KI-Anfragen zu starten.",
+                "Enable ChatGPT plan usage to send AI requests.") : "";
+        renderConnectionList();
+    };
+    const refreshChatGPTAccounts = async () => {
+        let revision = ++chatGPTAccountRevision;
+        let connection = await request("/chatgpt/accounts", {});
+        if (revision === chatGPTAccountRevision) renderChatGPTAccounts(connection);
+    };
+    const renderConnectionList = () => {
+        connectionList.replaceChildren();
+        const row = (name, title, detail, ready = true) => {
+            let entry = add(connectionList, "li", undefined,
+                "display:grid;gap:3px;padding:8px 0;border-bottom:1px solid var(--zqs-border);");
+            add(entry, "strong", title + (savedProvider === name && ready ? ui(" · Aktiv", " · Active") : ""));
+            add(entry, "small", detail, "color:var(--zqs-muted);overflow-wrap:anywhere;");
+        };
+        for (let [name, title] of Object.entries(API_PROVIDERS)) {
+            if (name === "openai") title = ui("OpenAI (API-Schlüssel)", "OpenAI (API key)");
+            if (connectionDetails.api_keys[name]) row(name, title, ui("API-Schlüssel hinterlegt", "API key saved"));
+        }
+        let chatGPTAccounts = chatGPTConnection.accounts.filter(account => account.connected);
+        if (chatGPTAccounts.length) {
+            let selected = chatGPTAccounts.find(account => account.id === chatGPTConnection.active);
+            let enabled = selected?.plan_enabled === true;
+            row("chatgpt", ui("ChatGPT-Abo (OpenAI)", "ChatGPT plan (OpenAI)"), enabled
+                ? ui("ChatGPT-Kontingent freigegeben", "ChatGPT plan usage enabled")
+                : ui("Konto verbunden", "Account connected"), enabled);
+        }
+        if (connectionDetails.ollama) {
+            let {model, url} = connectionDetails.ollama;
+            row("ollama", "Ollama", ui("Lokal eingerichtet", "Local configuration saved") + " · " + model + " · " + url);
+        }
+        if (!connectionList.children.length) add(connectionList, "li", ui(
+            "Keine Verbindungen hinterlegt.", "No saved connections yet."), "color:var(--zqs-muted);padding-top:6px;");
+    };
+    const renderConnections = saved => {
+        savedProvider = saved.provider;
+        connectionDetails = saved.connections || {api_keys: {[saved.provider]:Boolean(saved.has_key)},
+            ollama:saved.ollama_model ? {model:saved.ollama_model,url:saved.ollama_url} : null};
+        renderConnectionList();
+        updateCredentialStatus();
+    };
     const updateProvider = (providerChanged = false) => {
-        keyBox.style.display = ["openai", "anthropic", "deepseek"].includes(provider.value) ? "block" : "none";
+        keyBox.style.display = Object.hasOwn(API_PROVIDERS, provider.value) ? "block" : "none";
         ollamaBox.style.display = provider.value === "ollama" ? "block" : "none";
+        chatGPTBox.style.display = provider.value === "chatgpt" ? "block" : "none";
+        model.readOnly = provider.value === "chatgpt";
         model.value = modelForProvider(provider.value, model.value, providerChanged);
+        if (providerChanged && provider.value === "ollama" && connectionDetails.ollama) {
+            model.value = connectionDetails.ollama.model;
+            ollamaURL.value = connectionDetails.ollama.url;
+        }
+        updateCredentialStatus();
         modelPlaceholder(ui("Modelle laden …", "Load models…"));
         modelInfo.textContent = "";
-    };
-    const get = async path => {
-        try {
-            let response = await serviceRequest("GET", path, {timeout:5000});
-            return JSON.parse(response.responseText);
-        } catch (error) { throw serviceError(error); }
     };
     let modelListRequest = 0;
     const showModelListing = listing => {
         modelPlaceholder(ui("Modell auswählen …", "Choose a model…"));
         for (let entry of listing.models) {
-            let option = add(modelChoices, "option", entry.label); option.value = entry.id;
+            let label = entry.label;
+            let defaultModel = DEFAULT_MODELS[provider.value === "chatgpt" ? "openai" : provider.value];
+            if (entry.id === defaultModel)
+                label += ui(" · Standard", " · Default");
+            let option = add(modelChoices, "option", label);
+            option.value = entry.id;
         }
         if (listing.models.some(entry => entry.id === model.value)) modelChoices.value = model.value;
         if (listing.source === "suggestions") {
@@ -1852,6 +2919,15 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         else { modelPlaceholder(ui("Modelle werden geladen …", "Loading models…")); modelInfo.textContent = ""; }
         modelProgress.start();
         try {
+            if (chosenProvider === "chatgpt") {
+                await refreshChatGPTAccounts();
+                if (sequence !== modelListRequest || provider.value !== chosenProvider) return;
+                if (!chatGPTConnection.accounts.some(account => account.id === chatGPTConnection.active && account.plan_enabled)) {
+                    modelPlaceholder(ui("Mit ChatGPT fortfahren", "Continue with ChatGPT"));
+                    model.value = "";
+                    return;
+                }
+            }
             let listing = await request("/models", {
                 provider: chosenProvider, api_key: apiKey.value.trim(),
                 ollama_url: ollamaURL.value.trim(),
@@ -1859,6 +2935,11 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             if (sequence !== modelListRequest || provider.value !== chosenProvider) return;
             if (!listing.models?.length && MODEL_SUGGESTIONS[chosenProvider]) listing = {source:"suggestions",reason:"empty",
                 models:MODEL_SUGGESTIONS[chosenProvider].map(id=>({id,label:id}))};
+            if (chosenProvider === "chatgpt" && !listing.models?.some(entry => entry.id === model.value)) {
+                let available = listing.models || [];
+                model.value = available.find(entry => entry.id === DEFAULT_MODELS.openai)?.id ||
+                    (available.length === 1 ? available[0].id : "");
+            }
             showModelListing(listing);
         } catch (error) {
             if (sequence !== modelListRequest || provider.value !== chosenProvider) return;
@@ -1869,11 +2950,68 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             if (sequence === modelListRequest) modelProgress.stop();
         }
     };
+    chatGPTChoice.addEventListener("change", async () => {
+        let chosen = chatGPTChoice.value;
+        if (!chosen) { renderChatGPTAccounts(chatGPTConnection, ""); return; }
+        try {
+            let connection = await request("/chatgpt/select", {account:chosen});
+            renderChatGPTAccounts(connection);
+            await loadModels();
+        } catch (error) { chatGPTStatus.textContent = error.message; }
+    });
+    chatGPTSignIn.addEventListener("click", async () => {
+        let attempt;
+        chatGPTSignInBusy = true;
+        chatGPTSignIn.disabled = chatGPTChoice.disabled = chatGPTDisconnect.disabled = true;
+        chatGPTProgress.start();
+        try {
+            let started = await request("/chatgpt/start", {account:chatGPTChoice.value});
+            attempt = started.attempt;
+            let url = started.authorize_url;
+            if (typeof url !== "string" || !/^https:\/\/auth\.openai\.com\/api\/accounts\/authorize\?[^\s#]+$/.test(url))
+                throw new Error(ui("Ungültige Adresse für ChatGPT-Anmeldung.", "Invalid ChatGPT sign-in URL."));
+            Zotero.launchURL(url);
+            chatGPTStatus.textContent = ui("Bestätige die Anmeldung im Browser.", "Complete sign-in in your browser.");
+            while (!overlay.zitatlotseClosing && provider.value === "chatgpt") {
+                let status = await request("/chatgpt/status", {attempt});
+                if (status.state === "complete") {
+                    attempt = null;
+                    renderChatGPTAccounts(status.connection);
+                    await loadModels();
+                    if (status.first_plan) chatGPTWelcome.style.display = "block";
+                    return;
+                }
+                if (status.state !== "waiting") throw new Error(status.message || ui("Anmeldung beendet.", "Sign-in ended."));
+                await new Promise(resolve => setTimeout(resolve, 750));
+            }
+        } catch (error) { chatGPTStatus.textContent = error.message; }
+        finally {
+            if (attempt) request("/chatgpt/cancel", {attempt}).catch(error => Zotero.logError(error));
+            chatGPTSignInBusy = false;
+            chatGPTSignIn.disabled = chatGPTChoice.disabled = false;
+            chatGPTDisconnect.disabled = !chatGPTConnection.accounts.some(account => account.id === chatGPTChoice.value && account.connected);
+            chatGPTProgress.stop();
+        }
+    });
+    chatGPTDisconnect.addEventListener("click", async () => {
+        chatGPTDisconnect.disabled = true;
+        try {
+            let result = await request("/chatgpt/disconnect", {account:chatGPTChoice.value});
+            renderChatGPTAccounts(result.connection);
+            await loadModels();
+            if (!result.revoked) chatGPTStatus.textContent = ui(
+                "Lokal abgemeldet. Die Bestätigung von ChatGPT fehlt. Du kannst den Zugriff in ChatGPT widerrufen.",
+                "Signed out here. You can revoke access in ChatGPT settings if the remote session remains active.");
+        } catch (error) { chatGPTStatus.textContent = error.message; }
+        finally {
+            chatGPTDisconnect.disabled = !chatGPTConnection.accounts.some(account => account.id === chatGPTChoice.value && account.connected);
+        }
+    });
     const refreshStatus = async () => {
         let requestedLibraryID = currentLibraryID;
         indexStatusProgress.start();
         try {
-            let data = await get("/status?library_id=" + requestedLibraryID);
+            let data = await getServiceJSON("/status?library_id=" + requestedLibraryID);
             if (requestedLibraryID === currentLibraryID) {
                 indexState.textContent = ui("In dieser Bibliothek: ", "In this library: ") +
                     data.documents + " PDFs · " + data.chunks +
@@ -1888,14 +3026,14 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     const loadSettings = async () => {
         settingsProgress.start();
         try {
-            let saved = await get("/settings");
+            let saved = await getServiceJSON("/settings?connections=1");
             provider.value = saved.provider;
             model.value = saved.model;
             ollamaURL.value = saved.ollama_url;
             apiKey.value = "";
-            keyState.textContent = saved.has_key ? ui("Ein Schlüssel ist im System gespeichert.", "A key is saved in the system.")
-                : ui("Noch kein Schlüssel gespeichert.", "No key saved yet.");
+            renderConnections(saved);
             updateProvider();
+            if (saved.provider !== "chatgpt") refreshChatGPTAccounts().catch(error => Zotero.logError(error));
             loadModels();
         } catch (error) {
             if (settingsPanel.style.display !== "none") report(ui("Einstellungen konnten nicht geladen werden: ",
@@ -1904,10 +3042,11 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     };
     const loadSearchSettings = async () => {
         searchModeChoice.disabled = true;
+        for (let {input} of evidenceNumbers) input.disabled = true;
         agentEnabled.disabled = agentSteps.disabled = saveAgentSettings.disabled = true;
         agentSettingsProgress.start();
         try {
-            let saved = await get("/settings");
+            let saved = await getServiceJSON("/settings");
             activeSearchMode = saved.search_mode === "fast" ? "fast" : "thorough";
             activeSearchLanguage = saved.search_language || "auto";
             renderSearchLanguages();
@@ -1916,6 +3055,11 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             searchModeChoice.disabled = false;
             optimizedChoice.checked = saved.latency_optimized === true;
             optimizedChoice.disabled = false;
+            for (let setting of evidenceNumbers) {
+                if (validEvidenceNumber(setting, saved[setting.key])) setting.savedValue = saved[setting.key];
+                setting.input.value = String(setting.savedValue);
+                setting.input.disabled = false;
+            }
             if (typeof saved.agentic_enabled !== "boolean") throw new Error(ui(
                 "Bitte den lokalen Suchdienst aus dem aktuellen Quellcode-Paket aktualisieren.",
                 "Update the local search service from the current source package."));
@@ -1959,7 +3103,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     const loadEmbeddingModels = async () => {
         clearTimeout(embeddingTimer);
         try {
-            let data = await get("/embedding-models");
+            let data = await getServiceJSON("/embedding-models");
             if (overlay.zitatlotseClosing) return;
             embeddingModels = data.models || [];
             activeEmbedding = data.active_model;
@@ -2063,7 +3207,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         }
     });
     embeddingRetry.addEventListener("click", async () => {
-        let data = await get("/embedding-models");
+        let data = await getServiceJSON("/embedding-models");
         embeddingChoice.value = data.job.model;
         await changeEmbedding(true);
     });
@@ -2097,6 +3241,30 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             report(ui("Speichern fehlgeschlagen: ", "Save failed: ") + error.message);
         } finally { optimizedChoice.disabled = false; optimizedProgress.stop(); }
     });
+    for (let setting of evidenceNumbers) setting.input.addEventListener("change", async () => {
+        let {input, key} = setting;
+        let text = input.value.trim();
+        let value = Number(text);
+        if (!text || !validEvidenceNumber(setting, value)) {
+            input.value = String(setting.savedValue);
+            report(setting.invalid);
+            return;
+        }
+        for (let field of evidenceNumbers) field.input.disabled = true;
+        evidenceProgress.start();
+        try {
+            let saved = await request("/settings", {[key]:value});
+            if (saved[key] !== value) throw new Error(ui("Suchdienst aktualisieren.", "Update the search service."));
+            setting.savedValue = value;
+            report(ui("Gilt ab der nächsten Belegsuche.", "Applies to the next evidence search."));
+        } catch (error) {
+            report(ui("Speichern fehlgeschlagen: ", "Save failed: ") + error.message);
+        } finally {
+            input.value = String(setting.savedValue);
+            for (let field of evidenceNumbers) field.input.disabled = false;
+            evidenceProgress.stop();
+        }
+    });
     activityEnabled.addEventListener("change", async () => {
         let previous = showAIActivity;
         showAIActivity = activityEnabled.checked;
@@ -2129,11 +3297,11 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         try {
             let saved = await request("/settings", {
                 provider:provider.value, model:model.value.trim(), api_key:apiKey.value.trim(),
-                ollama_url:ollamaURL.value.trim()
+                ollama_url:ollamaURL.value.trim(), include_connections:true,
             });
             apiKey.value = "";
-            keyState.textContent = saved.has_key ? ui("Schlüssel ist im System gespeichert.", "Key is saved in the system.")
-                : ui("Noch kein Schlüssel gespeichert.", "No key saved yet.");
+            setMascotModelAccess(saved.provider);
+            renderConnections(saved);
             report(ui("Verbindung gespeichert: ", "Connection saved: ") + saved.provider + ".");
             loadModels();
             return true;
@@ -2175,7 +3343,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         serviceState.textContent = ui("Lokaler Suchdienst wird geprüft …", "Checking local search service…");
         serviceProgress.start();
         try {
-            let healthResult = await get("/health");
+            let healthResult = await getServiceJSON("/health");
             serviceState.textContent = healthResult.models_cached === false
                 ? ui("Lokaler Suchdienst läuft. Die Modelle werden bei der ersten Verarbeitung heruntergeladen; dafür ist Internet nötig.",
                     "Local service is running. Models will download during first processing; internet is required.")
@@ -2359,14 +3527,14 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             });
         }
     };
-    const addBubble = (role, message) => {
-        let bubble = add(chatHistory, "div", message,
+    const addBubble = ({role, content, evidence}) => {
+        let bubble = add(chatHistory, "div", content,
             "align-self:" + (role === "user" ? "flex-end" : "flex-start") +
-            ";box-sizing:border-box;min-width:0;max-width:90%;overflow-wrap:anywhere;padding:10px 12px;border-radius:10px;line-height:1.45;white-space:pre-wrap;background:" +
+            ";flex:none;box-sizing:border-box;min-width:0;max-width:90%;overflow-wrap:anywhere;padding:10px 12px;border-radius:10px;line-height:1.45;white-space:pre-wrap;background:" +
             (role === "user" ? "var(--zqs-primary);color:#fff;" : "var(--zqs-inset);color:var(--zqs-text);"));
         bubble.classList.add("zqs-chat-bubble");
         bubble.setAttribute("data-role", role);
-        chatHistory.scrollTop = chatHistory.scrollHeight;
+        if (evidence) renderEvidenceDistribution(bubble, evidence, {compact:true});
     };
     const renderEvidence = (container, state, hits) => {
         let balance = state.evidence;
@@ -2387,28 +3555,81 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         }
         let summary = add(container, "div", undefined, "padding-top:16px;border-top:1px solid var(--zqs-border);", "zqs-evidence-balance");
         add(summary, "strong", ui("Verteilung der Pro-/Kontra-Fundstellen", "Distribution of supporting/opposing passages"));
-        let directional = balance.pro + balance.contra;
-        if (directional) {
-            let pro = balance.pro_percent, contra = balance.contra_percent;
-            let bar = add(summary, "div", undefined,
-                "display:flex;width:100%;height:28px;overflow:hidden;border-radius:8px;margin:12px 0;background:var(--zqs-inset);", "zqs-evidence-bar");
-            bar.setAttribute("role", "img");
-            bar.setAttribute("aria-label", "Pro " + pro + "%, " + ui("Kontra ", "Contra ") + contra + "%");
-            add(bar, "div", "", "height:100%;width:" + pro + "%;background:#168450;transition:width .35s ease;");
-            add(bar, "div", "", "height:100%;width:" + contra + "%;background:#cf3c48;transition:width .35s ease;");
-            add(summary, "p", "Pro: " + balance.pro + " (" + pro + "%) · " + ui("Kontra: ", "Contra: ") + balance.contra + " (" + contra + "%)");
-        } else add(summary, "p", ui("Keine eindeutig unterstützenden oder widersprechenden Belege gefunden.",
-            "No clearly supporting or opposing evidence found."));
-        add(summary, "small", ui("Ausgewertet: ", "Assessed: ") + balance.total + ui(" unterschiedliche Fundstellen. Neutral/unklar: ", " distinct passages. Neutral/unclear: ") + balance.neutral +
+        renderEvidenceDistribution(summary, balance, {barID:"zqs-evidence-bar"});
+        add(summary, "small", evidenceCoverage(balance) + ui(". Neutral/unklar: ", ". Neutral/unclear: ") + balance.neutral +
             ui(". Die Prozentwerte beziehen sich auf Pro- und Kontra-Fundstellen.", ". Percentages refer to supporting and opposing passages."), "color:var(--zqs-muted);line-height:1.5;");
+    };
+    const placeCompletionMascot = () => {
+        if (completionMascot.style.display === "none") {
+            statusRow.classList.remove("zqs-status-with-mascot");
+            return;
+        }
+        let size = 0;
+        let right = 30;
+        let top = "50%";
+        let hasActivity = chatPanel.style.display !== "none" && activityPanel.open &&
+            activityPanel.style.display !== "none" && doc.createRange;
+        let layoutWidth = hasActivity ? activityList.offsetWidth : 0;
+        if (layoutWidth > 0) {
+            let bounds = activityList.getBoundingClientRect();
+            let textRight = bounds.left;
+            let range = doc.createRange();
+            // Find the free area without reserving any width in the scrollable log.
+            for (let item of activityList.children) {
+                for (let part of item.children) {
+                    range.selectNodeContents(part);
+                    for (let line of range.getClientRects()) {
+                        if (line.top < bounds.bottom && line.bottom > bounds.top) {
+                            textRight = Math.max(textRight, line.right);
+                        }
+                    }
+                }
+            }
+            // Text rectangles are scaled during the opening animation. Place the mascot in layout pixels.
+            let freeWidth = bounds.width > 0 ? (bounds.right - textRight) * layoutWidth / bounds.width - 36 : 0;
+            let layoutHeight = activityList.offsetHeight;
+            size = Math.floor(Math.min(128, (layoutHeight - 8) / 1.112, freeWidth));
+            right += Math.min(20, Math.max(0, freeWidth - size));
+            top = activityList.offsetTop + layoutHeight / 2 + "px";
+        }
+        let inActivity = size >= 64;
+        let target = inActivity ? activityPanel : statusRow;
+        if (completionMascot.parentElement !== target) target.append(completionMascot);
+        statusRow.classList.toggle("zqs-status-with-mascot", !inActivity);
+        completionMascot.style.setProperty("--zqs-mascot-size", (inActivity ? size : 30) + "px");
+        completionMascot.style.top = inActivity ? top : "50%";
+        completionMascot.style.right = (inActivity ? right : 10) + "px";
+    };
+    const activityResizeObserver = win.ResizeObserver ? new win.ResizeObserver(placeCompletionMascot) : null;
+    if (activityResizeObserver) activityResizeObserver.observe(activityList);
+    else win.addEventListener?.("resize", placeCompletionMascot, {passive:true});
+    const renderSearchTiming = state => {
+        win.clearTimeout(searchTimingTimer);
+        let timing = searchTimingLabel(state);
+        if (searchTiming.textContent !== timing) searchTiming.textContent = timing;
+        searchTiming.style.display = timing ? "block" : "none";
+        if (state?.pending && Zotero.Prefs.get(SEARCH_TIME_PREF, true) !== false)
+            searchTimingTimer = win.setTimeout(() => renderSearchTiming(state), 250);
     };
     const refreshSearchProgress = () => {
         let mode = chatPanel.style.display !== "none" ? "chat"
             : searchPanel.style.display !== "none" ? "direct" : null;
         let state = mode && getSearchSession(currentLibraryID, mode);
+        renderSearchTiming(state);
         let busy = state && (state.pending || state.loadingMore);
+        let finished = state && !busy && state.hits !== null;
+        let reviewing = state?.pending && state.reviewTotal > 0;
+        let nextMascot = showSearchMascot(busy ? state.mascot : null);
+        if (mascot !== nextMascot) {
+            resetMascotGaze();
+            mascot = nextMascot;
+        }
         searchVisual.style.display = busy ? "block" : "none";
-        if (busy && state.reviewTotal > 0) searchProgress.update(state.reviewDone, state.reviewTotal);
+        completionMascot.style.display = finished ? "grid" : "none";
+        placeCompletionMascot();
+        if (reviewing && state.reviewBatches?.total > 0)
+            searchProgress.update(state.reviewBatches.completed, state.reviewBatches.total, false);
+        else if (reviewing) searchProgress.update(state.reviewDone, state.reviewTotal);
         else if (busy) searchProgress.start();
         else searchProgress.stop();
     };
@@ -2617,6 +3838,49 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             }
         }
     };
+    let renderedActivity;
+    const renderSearchStatus = (mode, state) => {
+        let isChat = mode === "chat";
+        if (isChat) {
+            chatPlan.style.display = activeAIProvider === "chatgpt" || state.planLimit ? "flex" : "none";
+            chatPlanText.textContent = state.planLimit ? ui("ChatGPT-Nutzungslimit erreicht", "ChatGPT usage limit reached")
+                : ui("ChatGPT-Abo wird verwendet", "Using ChatGPT plan");
+            activityEnabled.checked = showAIActivity;
+            activityPanel.style.display = showAIActivity && (state.pending || state.activity.length) ? "block" : "none";
+            if (activityPanel.open !== state.activityExpanded) activityPanel.open = state.activityExpanded;
+            let lastActivity = state.activity.at(-1);
+            let summary = ui("KI-Ablauf", "AI activity") + (lastActivity ? " · " + activityLabel(lastActivity)
+                : state.pending ? ui(" · Anfrage wird gestartet …", " · Starting request…") : "");
+            if (activitySummary.textContent !== summary) activitySummary.textContent = summary;
+            let tokens = tokenUsageLabel(state.usage);
+            if (activityUsage.textContent !== tokens) activityUsage.textContent = tokens;
+            activityUsage.style.display = tokens ? "block" : "none";
+            let activity = JSON.stringify(state.activity);
+            if (renderedActivity !== activity) {
+                let scrollTop = activityList.scrollTop;
+                let followActivity = activityList.scrollHeight - scrollTop - activityList.clientHeight < 30;
+                renderedActivity = activity;
+                activityList.replaceChildren();
+                for (let event of state.activity) {
+                    let label = activityLabel(event);
+                    if (!label) continue;
+                    let item = add(activityList, "li", undefined, "margin:8px 0;line-height:1.5;overflow-wrap:anywhere;");
+                    let seconds = Math.max(0, Math.floor(event.elapsed || 0));
+                    add(item, "small", Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0") + " · ", "color:var(--zqs-muted);");
+                    add(item, "span", label);
+                    if (event.query) add(item, "div", (event.language && event.language !== "all" ? event.language + ": " : "") + event.query,
+                        "color:var(--zqs-muted);font-size:13px;margin-top:2px;");
+                }
+                activityList.scrollTop = followActivity ? activityList.scrollHeight : scrollTop;
+            }
+        }
+        if ((isChat ? chatPanel : searchPanel).style.display !== "none") {
+            let message = state.status || ui("Bereit", "Ready");
+            if (status.textContent !== message) report(message);
+        }
+        refreshSearchProgress();
+    };
+    let renderedMessages;
     const renderSearchSession = mode => {
         let isChat = mode === "chat";
         let state = getSearchSession(currentLibraryID, mode);
@@ -2626,33 +3890,20 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         (isChat ? chatInput : query).value = state.draft;
         (isChat ? chatSend : search).disabled = state.pending || state.loadingMore;
         if (isChat) {
-            activityEnabled.checked = showAIActivity;
-            activityPanel.style.display = showAIActivity && (state.pending || state.activity.length) ? "block" : "none";
-            if (activityPanel.open !== state.activityExpanded) activityPanel.open = state.activityExpanded;
-            let lastActivity = state.activity.at(-1);
-            activitySummary.textContent = ui("KI-Ablauf", "AI activity") + (lastActivity ? " · " + activityLabel(lastActivity)
-                : state.pending ? ui(" · Anfrage wird gestartet …", " · Starting request…") : "");
-            let followActivity = activityList.scrollHeight - activityList.scrollTop - activityList.clientHeight < 30;
-            activityList.replaceChildren();
-            for (let event of state.activity) {
-                let label = activityLabel(event);
-                if (!label) continue;
-                let item = add(activityList, "li", undefined, "margin:8px 0;line-height:1.5;overflow-wrap:anywhere;");
-                let seconds = Math.max(0, Math.floor(event.elapsed || 0));
-                add(item, "small", Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0") + " · ", "color:var(--zqs-muted);");
-                add(item, "span", label);
-                if (event.query) add(item, "div", (event.language && event.language !== "all" ? event.language + ": " : "") + event.query,
-                    "color:var(--zqs-muted);font-size:13px;margin-top:2px;");
-            }
-            if (followActivity) activityList.scrollTop = activityList.scrollHeight;
             chatMode.value = state.searchMode;
             chatMode.disabled = state.pending || state.loadingMore;
             chatInput.setAttribute("placeholder", state.searchMode === "evidence"
                 ? ui("Aussage eingeben, z. B.: Modell X zeigt auf Datensatz Y Overfitting.", "Enter a claim, e.g.: Model X overfits on dataset Y.")
                 : ui("Stelle eine Frage an deine Bibliothek", "Ask your library a question"));
             chatSend.textContent = state.searchMode === "evidence" ? ui("Belege suchen", "Find evidence") : ui("Frage senden", "Send question");
-            chatHistory.replaceChildren();
-            for (let message of state.messages) addBubble(message.role, message.content);
+            let messagesChanged = renderedMessages !== state.messages;
+            if (messagesChanged || chatHistory.children.length < state.messages.length) {
+                let followChat = messagesChanged || chatHistory.scrollHeight - chatHistory.scrollTop - chatHistory.clientHeight < 30;
+                if (messagesChanged) chatHistory.replaceChildren();
+                renderedMessages = state.messages;
+                for (let message of state.messages.slice(chatHistory.children.length)) addBubble(message);
+                if (followChat) chatHistory.scrollTop = chatHistory.scrollHeight;
+            }
             chatFilterRow.style.display = state.reviewed && state.hits !== null ? "flex" : "none";
             chatShowAll.checked = state.showAll;
             chatShowAll.disabled = state.pending || state.loadingMore;
@@ -2685,14 +3936,15 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             "Matching passages from this library will appear here."), "margin:0;color:var(--zqs-muted);");
         renderPagination(mode, state, view);
         renderDocumentOverview(mode, state);
-        if ((isChat ? chatPanel : searchPanel).style.display !== "none")
-            report(state.status || ui("Bereit", "Ready"));
-        refreshSearchProgress();
+        renderSearchStatus(mode, state);
     };
-    onSessionChange = (id, mode) => {
-        if (id === currentLibraryID && !overlay.zitatlotseClosing) renderSearchSession(mode);
+    onSessionChange = (id, mode, progressOnly) => {
+        if (id !== currentLibraryID || overlay.zitatlotseClosing) return;
+        if (progressOnly) renderSearchStatus(mode, getSearchSession(id, mode));
+        else renderSearchSession(mode);
     };
     searchSessionListeners.add(onSessionChange);
+    overlay.zitatlotseProviderChanged = () => renderSearchStatus("chat", getSearchSession(currentLibraryID, "chat"));
     chatInput.addEventListener("input", () => {
         getSearchSession(currentLibraryID, "chat").draft = chatInput.value;
     });
@@ -2727,6 +3979,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         while (isCurrentSearchSession(libraryID, mode, state)) {
             let data = await request("/search", payload);
             if (!isCurrentSearchSession(libraryID, mode, state)) return null;
+            if (!payload.search_id && data.rag_timing) state.ragTiming = data.rag_timing;
             if (data.results?.length || !data.has_more || data.retrieval_complete !== false) return data;
             if (!data.search_id || !Number.isInteger(data.scored_chunks) || data.scored_chunks <= previousScored)
                 throw new Error(ui("Die Suche macht keinen Fortschritt. Bitte erneut suchen.",
@@ -2789,100 +4042,20 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             if (isCurrentSearchSession(libraryAtStart, mode, state)) notifySearchSession(libraryAtStart, mode);
         }
     };
-    const runChat = async () => {
-        let question = chatInput.value.trim();
+    const runChat = () => {
         let libraryAtStart = currentLibraryID;
-        let state = getSearchSession(libraryAtStart, "chat");
-        if (!question || state.pending || state.loadingMore) return;
-        let history = state.messages.slice(-6);
-        state.messages.push({role:"user",content:question});
-        state.draft = "";
-        state.pending = true;
-        state.searchLanguage = activeSearchLanguage;
-        clearDocumentOverview(state);
-        state.hits = null;
-        state.queries = [];
-        state.page = null;
-        state.resultPages = {};
-        state.totalResults = null;
-        state.viewPage = 1;
-        state.showAll = false;
-        state.reviewed = false;
-        state.selectedHits = null;
-        state.agentSteps = [];
-        state.evidence = null;
-        state.jobID = null;
-        state.activity = [];
-        state.reviewDone = state.reviewTotal = 0;
-        state.status = ui("Durchsuche Bibliothek …", "Searching library…");
-        notifySearchSession(libraryAtStart, "chat");
-        try {
-            state.scope = await collectionSearchScope(libraryAtStart, libraryCollections.get(libraryAtStart) || 0);
-            if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
-            let payload = {library_id:libraryAtStart,...state.scope,message:question,history,ui_lang:uiLang(),limit:20,
-                mode:state.searchMode,search_language:state.searchLanguage};
-            state.jobEndpoint = state.searchMode === "evidence" ? "/evidence" : "/chat";
-            let started = await request(state.jobEndpoint + "/start", payload);
-            state.jobID = started.job_id;
-            let jobScope = {library_id:libraryAtStart,collection_id:state.scope.collection_id || 0,job_id:started.job_id};
-            let data;
-            while (true) {
-                if (!isCurrentSearchSession(libraryAtStart, "chat", state)) {
-                    request(state.jobEndpoint + "/cancel", jobScope).catch(error => Zotero.logError(error));
-                    return;
-                }
-                let job = await request(state.jobEndpoint + "/status", jobScope);
-                if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
-                state.activity = Array.isArray(job.activity) ? job.activity : state.activity;
-                state.reviewDone = job.completed || 0;
-                state.reviewTotal = job.total || 0;
-                if (job.state === "complete") { data = job.result; break; }
-                if (job.state === "failed" || job.state === "cancelled") throw new Error(job.error || ui("Suche wurde zurückgesetzt.", "Search was reset."));
-                state.status = job.phase === "reviewing"
-                    ? state.searchMode === "evidence" ? ui("Bewerte Belege: ", "Assessing evidence: ") + state.reviewDone + " / " + state.reviewTotal
-                        : ui("KI wertet Fundstellen aus …", "AI is reviewing passages…")
-                    : ui("Durchsuche Bibliothek …", "Searching library…");
+        let search = submitLibraryQuestion(libraryAtStart, chatInput.value, {
+            searchLanguage:activeSearchLanguage,
+            onComplete:() => {
+                let scrollUnchanged = panel.scrollTop === panelScrollAtStart && chatHistory.scrollTop === historyScrollAtStart;
                 notifySearchSession(libraryAtStart, "chat");
-                await new Promise(resolve => setTimeout(resolve, 1000));
-            }
-            if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
-            let explanation = data.reply || "";
-            if (!data.used_ai && Object.keys(data.queries || {}).length) explanation += "\n" +
-                (data.ai_configured
-                    ? ui("KI derzeit nicht verfügbar: lokale Suche verwendet.",
-                        "AI is currently unavailable: using local search.")
-                    : ui("Ohne verbundene KI: lokale mehrsprachige Suche verwendet.",
-                        "No AI connected: using local multilingual search."));
-            if (data.warning) explanation += "\n" + data.warning;
-            state.messages.push({role:"assistant",content:explanation});
-            state.queries = Object.entries(data.queries || {}).filter(([language]) => language !== "default");
-            state.hits = data.results || [];
-            state.page = {id:data.search_id,next:data.next_offset,hasMore:data.has_more};
-            state.reviewed = data.reviewed === true || state.hits.some(hit => typeof hit.recommended === "boolean");
-            state.selectedHits = Array.isArray(data.selected_results) ? data.selected_results : null;
-            state.agentSteps = data.agent_steps || [];
-            state.activity = Array.isArray(data.activity) ? data.activity : state.activity;
-            state.evidence = data.evidence ? {...data.evidence,claim:question} : null;
-            storeResultsPage(state, data);
-            let selectedCount = state.selectedHits?.length ?? state.hits.filter(hit => hit.recommended === true).length;
-            state.status = state.reviewed ? selectedCount + ui(" von der KI ausgewählte Zitate", " AI-selected quotes") +
-                " · " + (data.total_results ?? state.hits.length) + ui(" Fundstellen", " passages")
-                : state.hits.length + ui(" Fundstellen aus dieser Bibliothek angezeigt.", " passages shown from this library.");
-            loadDocumentOverview(libraryAtStart, "chat", state, question, documentLanguageQueries(data));
-        } catch (error) {
-            if (isCurrentSearchSession(libraryAtStart, "chat", state)) {
-                let message = ui("KI-Suche fehlgeschlagen: ", "AI search failed: ") + error.message;
-                state.messages.push({role:"assistant",content:message});
-                state.status = message;
-            }
-        } finally {
-            state.pending = false;
-            if (isCurrentSearchSession(libraryAtStart, "chat", state)) {
-                notifySearchSession(libraryAtStart, "chat");
-                if (libraryAtStart === currentLibraryID && chatPanel.style.display !== "none" && !overlay.zitatlotseClosing)
+                if (scrollUnchanged && libraryAtStart === currentLibraryID && chatPanel.style.display !== "none" && !overlay.zitatlotseClosing)
                     chatResults.scrollIntoView?.({block:"nearest",behavior:"smooth"});
-            }
-        }
+            },
+        });
+        let panelScrollAtStart = panel.scrollTop;
+        let historyScrollAtStart = chatHistory.scrollTop;
+        return search;
     };
     chatSend.addEventListener("click", runChat);
     chatInput.addEventListener("keydown", event => {
@@ -2895,7 +4068,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         let state = getSearchSession(libraryAtStart, "direct");
         if (state.pending || state.loadingMore) return;
         state.draft = query.value;
-        state.pending = true;
+        beginSearch(state);
         state.searchLanguage = activeSearchLanguage;
         clearDocumentOverview(state);
         state.hits = null;
@@ -2923,6 +4096,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             if (isCurrentSearchSession(libraryAtStart, "direct", state))
                 state.status = ui("Suche fehlgeschlagen: ", "Search failed: ") + error.message;
         } finally {
+            state.searchFinishedAt = searchClock();
             state.pending = false;
             if (isCurrentSearchSession(libraryAtStart, "direct", state)) notifySearchSession(libraryAtStart, "direct");
         }
@@ -2935,6 +4109,208 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     health.click();
     loadSearchSettings();
     animateSearchWindow(overlay, shell, launchRect);
+}
+
+function createFloatingAssistant(win) {
+    let doc = win.document;
+    const add = (parent, tag, label, className) => {
+        let node = element(doc, tag, label);
+        if (className) node.classList.add(className);
+        parent.append(node);
+        return node;
+    };
+    let root = element(doc, "div");
+    root.id = "zqs-floating-assistant";
+    let launch = add(root, "button", undefined, "zqs-assistant-launch");
+    launch.type = "button";
+    launch.title = ui(
+        "Mit Zitatlotse chatten. Doppelklick öffnet die vollständige Suche.",
+        "Chat with Zitatlotse. Double-click to open the full search.");
+    launch.setAttribute("aria-label", launch.title);
+    launch.setAttribute("aria-expanded", "false");
+    const focusLaunch = () => {
+        launch.classList.add("zqs-assistant-restored-focus");
+        launch.focus();
+    };
+    launch.addEventListener("blur", () => launch.classList.remove("zqs-assistant-restored-focus"));
+    addMascotImage(launch, "meadow", "search-meadow.webp");
+    let idleMascot = addWavingMascot(launch);
+    const showSearchMascot = addSearchMascots(launch);
+    showSearchMascot();
+    let mini = add(root, "form", undefined, "zqs-mini-chat");
+    mini.hidden = true;
+    mini.setAttribute("aria-label", ui("Schnelle Suche", "Quick search"));
+    let input = add(mini, "input");
+    input.type = "text";
+    input.placeholder = ui("Deine Frage …", "Your question…");
+    input.setAttribute("aria-label", ui("Frage an die Bibliothek", "Question for the library"));
+    let status = add(root, "p", "", "zqs-mini-status");
+    status.id = "zqs-floating-assistant-status";
+    status.setAttribute("role", "status");
+    input.setAttribute("aria-describedby", status.id);
+    let activeTiming = add(root, "p", "", "zqs-mini-status");
+    let reply = add(root, "div", undefined, "zqs-mini-reply");
+    reply.hidden = true;
+    let replyText = add(reply, "div", "", "zqs-mini-reply-text");
+    replyText.tabIndex = 0;
+    replyText.setAttribute("aria-live", "polite");
+    let replyTiming = add(reply, "p", "", "zqs-mini-reply-timing");
+    let dismissReply = add(reply, "button", "×", "zqs-mini-reply-close");
+    dismissReply.type = "button";
+    dismissReply.title = ui("Antwort schließen", "Close answer");
+    dismissReply.setAttribute("aria-label", dismissReply.title);
+    const dismissedReplies = new WeakSet();
+    let displayedReply = null;
+    const showReply = answer => {
+        if (answer === displayedReply) return;
+        displayedReply = answer;
+        reply.hidden = !answer;
+        replyText.textContent = answer?.content.trim() || "";
+        if (answer?.evidence) renderEvidenceDistribution(replyText, answer.evidence,
+            {compact:true,barID:"zqs-mini-evidence-bar"});
+    };
+    dismissReply.addEventListener("click", () => {
+        if (displayedReply) dismissedReplies.add(displayedReply);
+        showReply(null);
+        if (mini.hidden) focusLaunch();
+        else input.focus();
+    });
+    const activeLibrary = () => selectedLibraryID(win.ZoteroPane) || Zotero.Libraries.userLibraryID;
+    let libraryID;
+    let clickTimer;
+    let jumpAttempt = 0;
+    let quickStatus = "";
+    const hideInput = () => {
+        mini.hidden = true;
+        launch.setAttribute("aria-expanded", "false");
+    };
+    const resetInteraction = () => {
+        win.clearTimeout(clickTimer);
+        jumpAttempt++;
+        quickStatus = "";
+        hideInput();
+    };
+    const render = () => {
+        if (root.hidden) return;
+        let id = activeLibrary();
+        if (id !== libraryID) {
+            resetInteraction();
+            libraryID = id;
+        }
+        let state = getSearchSession(id, "chat");
+        let busy = state.pending || state.loadingMore;
+        input.readOnly = busy;
+        idleMascot.hidden = busy;
+        showSearchMascot(busy ? state.mascot : null);
+        if (input.value !== state.draft) input.value = state.draft;
+        let lastActivity = state.activity.at(-1);
+        let message = quickStatus || (state.pending
+            ? (lastActivity && activityLabel(lastActivity)) || state.status
+            : "");
+        if (status.textContent !== message) status.textContent = message;
+        let answer = !state.pending && state.hits !== null ? state.messages.at(-1) : null;
+        showReply(answer?.role === "assistant" && answer.content.trim() && !dismissedReplies.has(answer) ? answer : null);
+        let timing = searchTimingLabel(state);
+        activeTiming.textContent = state.pending ? timing : "";
+        replyTiming.textContent = displayedReply ? timing : "";
+    };
+    const refresh = (id, mode) => {
+        if (mode === "chat" && (id === libraryID || id === activeLibrary())) render();
+    };
+    const toggle = () => {
+        if (root.hidden || doc.getElementById("zqs-overlay")) return;
+        render();
+        if (!mini.hidden) { hideInput(); return; }
+        mini.hidden = false;
+        launch.setAttribute("aria-expanded", "true");
+        input.focus();
+    };
+    const openFull = () => {
+        win.clearTimeout(clickTimer);
+        openSearchWindow(activeLibrary(), "chat", launch);
+    };
+    launch.addEventListener("click", event => {
+        if (event.detail === 0) { toggle(); return; }
+        if (event.detail > 1) return;
+        win.clearTimeout(clickTimer);
+        clickTimer = win.setTimeout(toggle, 350);
+    });
+    launch.addEventListener("dblclick", openFull);
+    mini.addEventListener("keydown", event => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        hideInput();
+        focusLaunch();
+    });
+    input.addEventListener("input", () => { getSearchSession(libraryID, "chat").draft = input.value; });
+    mini.addEventListener("submit", async event => {
+        event.preventDefault();
+        let question = input.value.trim();
+        let id = activeLibrary();
+        let state = getSearchSession(id, "chat");
+        if (!question || id !== libraryID || state.pending || state.loadingMore || mini.hidden || doc.getElementById("zqs-overlay")) return;
+        quickStatus = "";
+        let attempt = ++jumpAttempt;
+        let canJump = () => attempt === jumpAttempt && !root.hidden &&
+            !doc.getElementById("zqs-overlay") && activeLibrary() === id && isCurrentSearchSession(id, "chat", state);
+        hideInput();
+        focusLaunch();
+        await submitLibraryQuestion(id, question, {searchMode:"auto"});
+        if (!canJump()) return;
+        if (state.hits === null) {
+            quickStatus = state.status;
+            render();
+            return;
+        }
+        let matches = state.reviewed ? state.selectedHits ?? state.hits.filter(hit => hit.recommended === true) : state.hits;
+        let hit = matches.find(candidate => Number(candidate.library_id) === Number(id) && candidate.attachment_key && candidate.quote);
+        if (!hit) {
+            quickStatus = ui("Keine passende Textstelle zum Öffnen gefunden.", "No matching passage to open.");
+            render();
+            return;
+        }
+        quickStatus = ui("Textstelle wird im PDF gesucht …", "Locating the passage in the PDF…");
+        render();
+        try {
+            await openQuoteInPDF(hit, () => {
+                if (attempt !== jumpAttempt) return;
+                quickStatus = "";
+                render();
+            }, canJump);
+        } catch (error) {
+            if (!canJump()) return;
+            quickStatus = error.message;
+            render();
+        }
+    });
+    searchSessionListeners.add(refresh);
+    return {
+        root,
+        onMenuOpened() {
+            resetInteraction();
+            render();
+        },
+        onMenuClosed: render,
+        updateLibrary() {
+            if (libraryID !== activeLibrary()) render();
+        },
+        destroy() {
+            resetInteraction();
+            searchSessionListeners.delete(refresh);
+            root.remove();
+        },
+        updateVisibility() {
+            root.hidden = Zotero.Prefs.get(ASSISTANT_VISIBILITY_PREF, true) === false;
+            if (root.hidden) resetInteraction();
+            else render();
+        },
+    };
+}
+
+function destroyFloatingAssistant(win) {
+    floatingAssistants.get(win)?.destroy();
+    floatingAssistants.delete(win);
 }
 
 function renderSection({ body, item }) {
@@ -3028,7 +4404,7 @@ function startup({ rootURI }) {
             renderSection({ body, item });
         },
         onRender: renderSection,
-        onToggle: ({ body, item }) => renderSection({ body, item }),
+        onToggle: renderSection,
     });
     observerID = Zotero.Notifier.registerObserver({
         notify: async (event, type, ids) => {
@@ -3062,6 +4438,7 @@ function shutdown() {
     runtimeListeners.clear();
     searchSessions.clear();
     searchSessionListeners.clear();
+    for (let win of floatingAssistants.keys()) destroyFloatingAssistant(win);
     if (observerID) Zotero.Notifier.unregisterObserver(observerID);
     if (registeredSection) Zotero.ItemPaneManager.unregisterSection(registeredSection);
     for (let win of Zotero.getMainWindows()) onMainWindowUnload({ window: win });
@@ -3131,6 +4508,12 @@ function onMainWindowLoad({ window }) {
     window.MozXULElement.insertFTLIfNeeded("zitatfinder.ftl");
     let doc = window.document;
     ensureWindowStyles(doc);
+    if (!floatingAssistants.has(window)) {
+        let assistant = createFloatingAssistant(window);
+        floatingAssistants.set(window, assistant);
+        doc.documentElement.append(assistant.root);
+        assistant.updateVisibility();
+    }
     let syncQueued = false;
     let scheduleSync = () => {
         if (syncQueued) return;
@@ -3138,13 +4521,14 @@ function onMainWindowLoad({ window }) {
         setTimeout(() => {
             syncQueued = false;
             syncSidenavSearchButtons(window);
+            floatingAssistants.get(window)?.updateLibrary();
         }, 50);
     };
     scheduleSync();
     if (window.MutationObserver && doc.documentElement) {
         window.ZitatlotseSidenavObserver = new window.MutationObserver(scheduleSync);
         window.ZitatlotseSidenavObserver.observe(doc.documentElement, {
-            childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "style", "disabled"],
+            childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "style", "disabled", "aria-selected"],
         });
     }
     let tools = doc.getElementById("toolsMenu");
@@ -3169,6 +4553,7 @@ function onMainWindowLoad({ window }) {
 }
 
 function onMainWindowUnload({ window }) {
+    destroyFloatingAssistant(window);
     window.document.getElementById("zqs-notice-overlay")?.zitatlotseCloseNotice();
     window.ZitatlotseSidenavObserver?.disconnect();
     delete window.ZitatlotseSidenavObserver;
@@ -3179,6 +4564,7 @@ function onMainWindowUnload({ window }) {
     window.document.getElementById("zitatlotse-menubar")?.remove();
     window.document.getElementById("zqs-progress-style")?.remove();
     window.document.getElementById("zqs-window-style")?.remove();
+    window.document.documentElement.removeAttribute(MASCOT_ACCESS_ATTRIBUTE);
     window.document.querySelector('[href="zitatfinder.ftl"]')?.remove();
 }
 

@@ -118,6 +118,12 @@ def verify_xpi(path, version):
         normalize = lambda content: content.replace(b"\r\n", b"\n")
         if normalize(archive.read("bootstrap.js")) != normalize((ROOT/"plugin/bootstrap.js").read_bytes()):
             raise ValueError("XPI UI differs from tested working tree")
+        icons = json.loads((ROOT/"plugin/manifest.json").read_text(encoding="utf-8"))["icons"]
+        if manifest.get("icons") != icons:
+            raise ValueError("XPI icon metadata differs from tested working tree")
+        for asset in (*icons.values(), "search-mascot.webp", "search-meadow.webp"):
+            if archive.read(asset) != (ROOT/"plugin"/asset).read_bytes():
+                raise ValueError("XPI artwork differs from tested working tree: " + asset)
         for entry, key in (("runtime/backend.zip","backend_sha256"),("runtime/python.zip","runtime_sha256")):
             with archive.open(entry) as payload:
                 if hashlib.file_digest(payload, "sha256").hexdigest() != meta[key]:

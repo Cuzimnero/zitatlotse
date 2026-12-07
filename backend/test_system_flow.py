@@ -299,6 +299,51 @@ class SystemFlowTest(unittest.TestCase):
         self.assertTrue(all(h["position"]["rects"] for h in result["results"]))
         self.assertEqual(len(result["selected_results"]), 3)
 
+    def test_http_auto_chat_routes_comparison_and_ordinary_questions_in_same_scope(self):
+        self.post("/settings", {"provider":"ollama", "model":"test-only", "agentic_enabled":False})
+        claim = "Overfitting increases validation error."
+        modes = []
+
+        def llm(prompt, configuration):
+            if configuration.get("_purpose") == "routing":
+                mode = "evidence" if "dafür und dagegen" in prompt else "chat"
+                modes.append(mode)
+                return json.dumps({"mode":mode,"claim":claim if mode == "evidence" else ""})
+            if "\nPassages: " not in prompt:
+                queries = ["overfitting validation"] if "\nClaim: " in prompt else "overfitting validation"
+                return json.dumps({"queries":{"en":queries}})
+            sources = json.loads(prompt.split("\nPassages: ", 1)[1])
+            if "\nClaim: " not in prompt:
+                return '{"answer":"Validation evidence [1].","has_evidence":true,"selected_refs":[1]}'
+            return json.dumps({"assessments":[{"ref":source["ref"], "stance":"pro" if source["ref"] < 3 else "contra",
+                "scope":"direct", "reason":"Controlled test classification"} for source in sources]})
+
+        self.patch(server, "call_llm", Mock(side_effect=llm))
+        scope = {"library_id":71,"collection_id":10,"attachment_keys":["PDF"],"mode":"auto","ui_lang":"de"}
+        for question, expected in [("Welche Belege sprechen dafür und dagegen, dass Overfitting den Validierungsfehler erhöht?", "evidence"),
+                                   ("Wie wird der Validierungsfehler gemessen?", "chat")]:
+            with self.subTest(mode=expected):
+                token = self.post("/chat/start", {**scope,"message":question})
+                deadline = time.monotonic() + 5
+                while True:
+                    status = self.post("/chat/status", {**scope, **token})
+                    if status["state"] != "running": break
+                    self.assertLess(time.monotonic(), deadline, status)
+                    time.sleep(.01)
+                self.assertEqual(status["state"], "complete", status)
+                self.assertEqual(status["mode"], expected)
+                result = status["result"]
+                self.assertTrue(result["results"])
+                self.assertTrue(all(hit["library_id"] == 71 and hit["attachment_key"] == "PDF" for hit in result["results"]))
+                self.assertEqual([event["purpose"] for event in result["activity"] if event["type"] == "mode_selected"], [expected])
+                if expected == "evidence":
+                    self.assertEqual(result["claim"], claim)
+                    self.assertEqual((result["evidence"]["pro_percent"], result["evidence"]["contra_percent"]), (66.7, 33.3))
+                else:
+                    self.assertNotIn("evidence", result)
+                    self.assertEqual(result["reply"], "Validation evidence [1].")
+        self.assertEqual(modes, ["evidence", "chat"])
+
 
 if __name__ == "__main__":
     unittest.main()

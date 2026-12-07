@@ -130,6 +130,7 @@ Die technischen Namen stehen zusätzlich hier, damit jeder Eintrag des Ergebnisb
 | Methode | Was wird geprüft? |
 |---|---|
 | `test_failed_ai_review_never_displays_unreviewed_broad_candidates` | Scheitert die KI-Bewertung, erscheinen keine ungeprüften breiten Kandidaten als bestätigte Zitate. |
+| `test_auto_falls_back_to_chat_on_invalid_routing_or_when_no_provider_is_selected` | Die automatische Auswahl verwendet bei einer ungültigen Einordnung oder ohne KI die normale Suche mit der ursprünglichen Frage. |
 | `test_agent_toggle_and_unsupported_model_fallback` | Der Agentenschalter wirkt; ohne Tool-Unterstützung wird die normale Suche mit Hinweis verwendet. |
 | `test_chat_translates_german_request_for_english_documents` | Ein kontrollierter Plan übersetzt die Frage; Suchvariante, Auswertung und Quellenreferenzen werden korrekt weitergegeben. |
 | `test_review_can_reject_all_weak_results` | Die KI-Auswertung darf sämtliche schwachen Fundstellen ablehnen und muss dann keine Quelle auswählen. |
@@ -140,6 +141,14 @@ Die technischen Namen stehen zusätzlich hier, damit jeder Eintrag des Ergebnisb
 | `test_anthropic_uses_messages_endpoint_and_key_header` | Die kontrollierte Anthropic-Anfrage verwendet den Messages-Endpunkt und den richtigen Schlüsselheader. |
 | `test_deepseek_uses_own_endpoint` | DeepSeek-Anfragen verwenden den DeepSeek-Endpunkt. |
 | `test_deepseek_errors_distinguish_key_balance_and_model` | Fehler zu Schlüssel, Guthaben und Modell werden unterschiedlich erklärt. |
+| `test_deepseek_evidence_review_uses_larger_output_and_reports_retry_after` | Die Belegprüfung bekommt mehr Platz für die Antwort und übernimmt die Wartezeit des Anbieters bei HTTP 429. |
+| `test_chatgpt_validates_id_signature_nonce_audience_and_access_hash` | Windows CNG prüft die RSA-Signatur. Andere Empfänger, Nonces und Zugriffstokens werden abgelehnt. |
+| `test_chatgpt_loopback_rejects_bad_state_and_saves_protected_accounts` | Der lokale OAuth-Rückruf prüft den State und den PKCE-Austausch. Windows schützt die Kontodaten und Abmelden widerruft den Refresh-Token. |
+| `test_chatgpt_serializes_refresh_and_rotates_the_saved_token` | Gleichzeitige Modellanfragen erneuern einen abgelaufenen Token nur einmal und verwenden die neuen Zugangsdaten. |
+| `test_chatgpt_models_come_from_the_selected_account_catalog` | Die Modellliste nutzt die gewährte Verbindung des gewählten Kontos und filtert ausgeblendete Modelle. |
+| `test_chatgpt_uses_responses_stream_and_reports_usage` | Berechtigte Anfragen verwenden die öffentliche Responses API im Streaming-Modus und erfassen Token und Antwortzeit. |
+| `test_chatgpt_plan_limit_is_distinct_from_an_interrupted_stream` | Ein erschöpftes Abo-Kontingent und eine unterbrochene Antwort werden unterschiedlich erkannt. |
+| `test_chatgpt_native_tools_use_a_namespace_and_preserve_references` | Mehrstufige Suchen behalten die Funktionsaufruf-ID und senden Ergebnisse über die ChatGPT-Verbindung zurück. |
 | `test_ollama_model_picker_lists_installed_models` | Die kontrollierte Ollama-Antwort wird in eine Auswahl installierter Modelle umgesetzt. |
 | `test_deepseek_model_picker_uses_saved_key_without_exposing_it` | Die Modellabfrage nutzt den gespeicherten Schlüssel, gibt ihn aber nicht in der Liste zurück. |
 | `test_model_picker_rejects_remote_ollama_address` | Nicht lokale Ollama-Adressen werden abgewiesen. |
@@ -187,18 +196,29 @@ Die technischen Namen stehen zusätzlich hier, damit jeder Eintrag des Ergebnisb
 | Methode | Was wird geprüft? |
 |---|---|
 | `test_all_pages_all_batches_dedup_and_sixty_forty` | Alle Ergebnisseiten und Bewertungsbatches fließen ein; Duplikate zählen einmal und sechs Pro/vier Kontra ergeben 60/40. |
-| `test_neutral_only_has_no_percentage_and_no_selected_quotes` | Nur neutrale Fundstellen erzeugen weder Pro-/Kontra-Prozentwerte noch ausgewählte Belegzitate. |
+| `test_neutral_only_has_no_percentage_and_no_selected_quotes` | Neutrale Fundstellen benötigen von der KI nur Referenz und Einstufung. Der Originaltext bleibt verfügbar und es entstehen keine Pro-/Kontra-Prozentwerte. |
 | `test_invalid_refs_or_incomplete_review_fail_instead_of_false_balance` | Unvollständige Bewertungen oder fremde Referenzen ergeben einen Fehler statt einer falschen Bilanz. |
 | `test_foreign_library_hits_rejected` | Belegstellen aus einer fremden Bibliothek werden verworfen. |
 | `test_agent_collects_all_pages_even_when_finish_selects_no_quotes` | Die Belegprüfung lädt sämtliche Agenten-Fundstellen auch dann, wenn der erste Abschluss keine Zitate auswählt. |
 | `test_jobs_are_library_scoped_and_can_cancel_before_next_batch` | Hintergrundjobs sind bibliotheksgebunden und können vor dem nächsten Bewertungsschritt abgebrochen werden. |
 | `test_separate_aspect_queries_collect_all_pages_before_next_search` | Für bis zu zwei Aspektfragen pro Sprache werden alle Seiten vor dem nächsten Suchlauf geladen. Weitere Varianten entfallen. |
+| `test_batch_size_reviews_all_1573_passages_despite_legacy_limit` | Die Belegsuche bewertet alle 1.573 Fundstellen mit automatischer und eigener Paketgröße. Ein altes Gesamtlimit von 60 greift dabei nicht. |
+| `test_large_incomplete_batch_splits_and_retains_every_reference` | Unvollständig beantwortete große Pakete werden geteilt. Jede Referenz bleibt genau einmal in der Bilanz. |
+| `test_api_review_runs_provider_specific_batches_in_parallel_and_counts_tokens` | Anbieterabhängige Parallelität einschließlich 32 und 128 DeepSeek-Anfragen. Zeiten, Token und Fundstellen werden erfasst. |
+| `test_cancelled_parallel_review_stops_before_queuing_more_batches` | Abgesendete Pakete zählen noch nicht als geprüft. Ein Abbruch stoppt weitere Pakete und liefert kein Teilergebnis. |
+| `test_review_retries_a_rate_limited_batch_and_keeps_its_passages` | Nach wiederholtem HTTP 429 reduziert die Belegprüfung die Parallelität und prüft das ausstehende Paket vollständig. |
+| `test_deepseek_pauses_before_starting_the_next_request_group` | Zwischen konfigurierten Anfrageblöcken beginnt der Dienst erst nach der gemeinsamen Pause weitere Anfragen. |
+| `test_deepseek_rate_limit_pauses_other_requests_in_the_same_search` | Nach einer Ablehnung warten offene Belegpakete, bis genug laufende Anfragen abgeschlossen sind. Erfolgreiche Pakete werden nur einmal verarbeitet. |
 
 ### Ablaufanzeige, Abbruch und Suchmodi
 
 | Methode | Was wird geprüft? |
 |---|---|
 | `test_http_chat_jobs_deliver_live_activity_before_answer` | Ein echter lokaler Chatjob liefert bereits während des Laufs Ereignisse und schützt seinen Sammlungsbereich. |
+| `test_rag_mean_counts_only_initial_responses_and_stays_with_its_search` | Die mittlere lokale Antwortzeit zählt erste Suchantworten und bleibt beim jeweiligen Suchjob. Gespeicherte Ergebnisseiten verändern den Durchschnitt nicht. |
+| `test_api_mean_counts_completed_cloud_responses_with_or_without_usage` | Vollständig empfangene Cloud-Antworten zählen auch ohne Tokenangaben. Direkt aufeinanderfolgende Suchjobs, lokale Antworten und HTTP-Fehler verfälschen den Mittelwert nicht. |
+| `test_usage_counts_provider_formats_and_cached_input` | Die Tokenzählung liest die Nutzungsfelder der unterstützten Anbieter und zählt Anthropic-Cache-Eingaben korrekt hinzu. |
+| `test_usage_tracks_routing_and_tool_calls_live_and_isolates_each_job` | Der Verbrauch aus Einordnung, Tool-Aufruf und Auswertung wird pro Suche erfasst und während des Laufs gemeldet. |
 | `test_live_events_are_bounded_sanitized_and_scoped` | Ereignislisten sind begrenzt, lassen Schlüssel und interne Reasoning-Inhalte weg und bleiben im Suchbereich. |
 | `test_each_native_search_and_next_model_call_report_real_events_and_keep_scope` | Suchläufe und Folgerunden melden tatsächliche Aktionen und behalten Bibliothek/Sammlung bei. |
 | `test_reset_cancels_before_any_fallback_or_model_call` | Ein Reset stoppt vor weiteren Fallback- oder Modellaufrufen. |
@@ -217,6 +237,12 @@ Die technischen Namen stehen zusätzlich hier, damit jeder Eintrag des Ergebnisb
 | `test_agent_options_persist_without_overwriting_provider_and_validate_limits` | Agentenoptionen bleiben gespeichert, erhalten Anbieterdaten und akzeptieren nur gültige Schrittlimits. |
 | `test_key_is_kept_out_of_settings_file_and_response` | API-Schlüssel landen im kontrollierten Schlüsselspeicher statt in Einstellungsdatei oder Rückgabe. |
 | `test_ollama_rejects_remote_endpoint` | Die Einstellungen akzeptieren nur lokale Ollama-Endpunkte. |
+| `test_saved_connections_keep_key_presence_and_ollama_after_switching` | Die Übersicht zeigt gespeicherte Schlüssel und die letzte Ollama-Konfiguration auch nach einem Anbieterwechsel an. |
+| `test_evidence_batch_size_persists_and_ignores_legacy_run_limit` | Die Paketgröße bleibt beim Anbieterwechsel erhalten. Null wählt die automatische Paketgröße und alte Gesamtlimits wirken sich nicht aus. |
+| `test_deepseek_evidence_concurrency_persists_within_supported_range` | Die DeepSeek-Parallelität bleibt unabhängig von der Paketgröße gespeichert und akzeptiert ganze Zahlen von 1 bis 128. |
+| `test_deepseek_experimental_profile_rolls_back_without_resetting_other_preferences` | Beim ersten Laden wird die gespeicherte DeepSeek-Testkombination aus Version 0.32.42 zurückgesetzt. Andere Modell- und Sucheinstellungen bleiben erhalten. |
+| `test_deepseek_request_group_size_and_pause_are_configurable` | Blockgröße und Pausenlänge für DeepSeek lassen sich separat und mit gültigen Grenzen speichern. |
+| `test_deepseek_flash_is_the_default_and_a_saved_model_takes_precedence` | Neue DeepSeek-Verbindungen verwenden Flash und die Standardwerte 16 Fundstellen, 32 parallele Anfragen und eine Sekunde Pause nach jeweils 16 Starts. Eine gespeicherte Modellwahl hat Vorrang. |
 | `test_health_accepts_only_this_service` | Der Starter erkennt ausschließlich die passende Zitatlotse-Health-Antwort. |
 | `test_os_lock_releases_and_stale_file_does_not_block` | Die Betriebssystemsperre wird freigegeben; eine alte Sperrdatei allein blockiert den Start nicht. |
 | `test_duplicate_supervisor_never_spawns_worker` | Ein zweiter Supervisor erzeugt keinen zusätzlichen Worker. |
@@ -250,6 +276,7 @@ Die technischen Namen stehen zusätzlich hier, damit jeder Eintrag des Ergebnisb
 | `test_http_parallel_searches_keep_results_in_their_library` | Acht parallele Suchanfragen mischen weder Bibliotheksergebnisse noch Sessions. |
 | `test_http_relevance_chart_deduplicates_pdf_copies_and_sorts_scores` | Echte indizierte Kopien zählen einmal; der höchste Chunkwert und die Reihenfolge der Diagrammkategorien stimmen. |
 | `test_http_evidence_job_assesses_original_passages_and_counts_balance` | Ein asynchroner Belegjob verarbeitet echte Treffer mit kontrollierter KI-Bewertung zu einer korrekten 2:1-Bilanz. |
+| `test_http_auto_chat_routes_comparison_and_ordinary_questions_in_same_scope` | Der automatische Chat führt eine Pro-/Kontra-Frage und eine Sachfrage über den jeweils gewählten Ablauf in derselben Sammlung aus. |
 
 ## 4. Die drei JavaScript-Prüfblöcke
 
@@ -324,7 +351,7 @@ Echte Modelle nur aus einem vorhandenen Cache laden oder einen Download separat 
 | `test_accelerated_chat_uses_two_calls_and_skips_unneeded_agent` | Erfolgreiche normale KI-Frage nutzt genau zwei simulierte Anbieteranfragen, ohne zusätzliche Tool-Runde; DeepSeek-Planung deaktiviert Thinking, die Auswertung behält es. |
 | `test_shared_call_budget_includes_retries_and_restores_request_context` | Gemeinsames Aufruf-/Zeitbudget lässt keine weiteren Anfragen nach Erschöpfung zu und wirkt nicht auf andere Jobs. |
 | `test_missing_evidence_uses_bounded_native_followup_without_false_quotes` | Bei fehlenden Belegen folgen native Tool-Suchen, insgesamt höchstens fünf simulierte Anbieteraufrufe; ohne belegte Antwort erscheinen keine Zitate. |
-| `test_larger_evidence_batches_review_every_reference_without_changing_balance` | 48 kurze Belege benötigen zwei statt sechs Auswertungsanfragen; alle Referenzen und Pro-/Kontra-Zuordnungen bleiben erhalten, lange Texte erzwingen kleinere Pakete. |
+| `test_larger_evidence_batches_review_every_reference_without_changing_balance` | 48 kurze Fundstellen ergeben drei DeepSeek-Pakete, zwei OpenAI-Pakete und sechs Ollama-Pakete. Lange Texte begrenzen die Paketgröße. |
 | `test_acceleration_setting_persists_and_rejects_non_boolean_values` | Der Testmodus ist voreingestellt, abschaltbar und dauerhaft gespeichert; ungültige Einstellungen werden abgelehnt. |
 
 Die JavaScript-Oberflächentests prüfen zusätzlich Seiten mit weniger als 20 Treffern, leere Zwischenfenster und die Fortsetzung aus der Ansicht nur empfohlener Zitate. Laufzeitmessungen mit echten lokal gespeicherten Modellen werden getrennt dokumentiert; simulierte Anbieterantworten messen keine reale Cloud-Latenz.
