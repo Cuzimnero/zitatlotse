@@ -19,7 +19,7 @@ flowchart LR
     H --> I[Load models on first use]
 ```
 
-The user does not start a separate program. After a PC restart, Zotero starts the service again. While Zotero is open, the add-on checks the service every 30 seconds. Setup errors appear in the search window and can be retried with **Check search service**.
+Zotero starts the service in the background when it opens or when Zitatlotse is installed or updated. The service stays ready until Zotero closes or you choose **Stop search service** in the menu or via the robot. Submitting a search wakes it after a manual stop. Setup errors appear in the search window.
 
 ## 1. Process a new PDF or library
 
@@ -45,8 +45,8 @@ For a library item, process its PDF attachments. A library scan reindexes only o
 1. Validate the scope. If the selected collection is empty, return no results.
 2. Encode the query with the active local encoder.
 3. Coarsely exclude only extremely unlikely documents.
-4. Compare all remaining chunks using cosine similarity.
-5. In normal mode, rerank similar candidates with BERTScore. In fast mode, skip this step and rank by cosine alone; results may be less accurate. Choose the mode in Settings → Search speed.
+4. Compare remaining chunks using cosine similarity, and independently find keyword matches in the selected scope using BM25. Merge the two rankings with Reciprocal Rank Fusion.
+5. In normal mode, rerank the candidates with BERTScore. Fast mode uses the fused ranking directly and may return less accurate results. Choose the mode in Settings → Search speed.
 6. Apply literal-query and relevance rules, then deduplicate overlaps.
 7. Show paginated quotations with paper title and PDF page.
 
@@ -98,10 +98,10 @@ The model decides whether it needs another query. The service controls the scope
 
 **Input:** a concrete claim, for example, “Smaller image patches improve representation quality without additional compute.” This is an example input, not a guaranteed test question.
 
-1. Search for supporting, opposing and relevant aspects of the claim.
-2. Allow additional queries if multi-step search is enabled and supported.
-3. Have the model assess candidates retrieved during the flow in limited groups.
-4. Validate source references; classify evidence as supporting, opposing or neutral/unclear.
+1. Check for a testable claim. If the input is an open question without a claim, use `stop_evidence_search` and ask the user to enter a claim or switch to AI Search.
+2. Search for supporting, opposing and relevant aspects of the claim. Allow additional queries if multi-step search is enabled and supported.
+3. Group unique passages by size. With two stages enabled, reuse matching verdicts, screen the remaining passages and review possible evidence and ambiguous cases in detail. With the option off, the selected model reviews all passages.
+4. Validate source references and classify evidence as supporting, opposing or neutral/unclear.
 5. Show findings, reasons and original quotations with paper references.
 6. Calculate the supporting/opposing shares as `supporting / (supporting + opposing)` and `opposing / (supporting + opposing)`. Show neutral passages separately.
 
@@ -171,6 +171,4 @@ A model appearing in a catalog does not prove it supports tool calls. If multi-s
 
 ## 12. Windows startup and service failures
 
-After sign-in, the Windows task is expected to start the launcher. Opening the Zotero menu can also start it directly if the service is unavailable. The launcher uses an operating-system lock and monitors the worker. A worker crash triggers another launch.
-
-**Open failure case:** in recent tests, Windows did not automatically recover within 100 seconds after both the supervisor and worker were lost. Restart the service through the menu or startup script. An additional independent recovery mechanism still needs to be implemented and tested.
+Open Zitatlotse or run a search or PDF processing action to start the local service. A worker crash triggers another launch while Zotero is open. If the whole process tree is lost, the next request starts it again. Closing Zotero stops both processes.

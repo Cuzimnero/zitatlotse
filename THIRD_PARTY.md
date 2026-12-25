@@ -16,7 +16,7 @@ The MIT license in this repository applies to original project code and document
 
 **PyMuPDF and MuPDF are available under AGPL or commercial license terms.** The free distribution uses AGPL builds. Their license texts are in the bundled runtime; the corresponding unmodified source is also provided as a release asset. The MIT license for original project code does not remove AGPL rights or obligations. The complete distribution is therefore not exclusively MIT licensed.
 
-Exact versions of bundled packages are listed in `PACKAGES.json` inside `runtime/python.zip`. License texts and copyright notices for transitive dependencies remain in `Lib/site-packages/*dist-info/licenses` or the relevant `LICENSE` files. The source build references `backend/requirements.txt`; review future runtime builds separately.
+Exact versions of bundled packages are listed in `PACKAGES.json` inside the separate `windows-x64-runtime.zip` release asset. License texts and copyright notices for transitive dependencies remain in `Lib/site-packages/*dist-info/licenses` or the relevant `LICENSE` files.
 
 ## Models
 

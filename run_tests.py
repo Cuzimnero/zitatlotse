@@ -107,6 +107,8 @@ def command_stage(name, command, output, timeout=120, environment=None):
 
 
 def verify_xpi(path, version):
+    from package import BACKEND, RELEASES_URL, RUNTIME_ASSET, backend_runtime_files, packaged_bootstrap, sha256_file
+
     with ZipFile(path) as archive:
         if archive.testzip() is not None: raise ValueError("XPI CRC failure")
         manifest = json.loads(archive.read("manifest.json"))
@@ -116,7 +118,10 @@ def verify_xpi(path, version):
         # Git normalizes text line endings; the already-tested release archive
         # may contain CRLF. Accept that difference, but still compare all code.
         normalize = lambda content: content.replace(b"\r\n", b"\n")
-        if normalize(archive.read("bootstrap.js")) != normalize((ROOT/"plugin/bootstrap.js").read_bytes()):
+        setup_script = archive.read("runtime/setup.ps1")
+        if normalize(setup_script) != normalize((ROOT/"runtime/setup.ps1").read_bytes()):
+            raise ValueError("XPI setup script differs from tested working tree")
+        if normalize(archive.read("bootstrap.js")) != normalize(packaged_bootstrap(meta, setup_script.decode("utf-8"))):
             raise ValueError("XPI UI differs from tested working tree")
         icons = json.loads((ROOT/"plugin/manifest.json").read_text(encoding="utf-8"))["icons"]
         if manifest.get("icons") != icons:
@@ -124,15 +129,23 @@ def verify_xpi(path, version):
         for asset in (*icons.values(), "search-mascot.webp", "search-meadow.webp"):
             if archive.read(asset) != (ROOT/"plugin"/asset).read_bytes():
                 raise ValueError("XPI artwork differs from tested working tree: " + asset)
-        for entry, key in (("runtime/backend.zip","backend_sha256"),("runtime/python.zip","runtime_sha256")):
-            with archive.open(entry) as payload:
-                if hashlib.file_digest(payload, "sha256").hexdigest() != meta[key]:
-                    raise ValueError("Payload checksum mismatch: " + entry)
+        if "runtime/python.zip" in archive.namelist() or path.stat().st_size >= 60_000_000:
+            raise ValueError("Release XPI must stay below 60 MB and exclude Python")
+        if meta["runtime_url"] != f"{RELEASES_URL}/v{version}/{RUNTIME_ASSET}":
+            raise ValueError("XPI points to the wrong release asset")
+        runtime = path.with_name(RUNTIME_ASSET)
+        if runtime.stat().st_size != meta["runtime_size"] or sha256_file(runtime) != meta["runtime_sha256"]:
+            raise ValueError("External runtime does not match the XPI")
+        with archive.open("runtime/backend.zip") as payload:
+            if hashlib.file_digest(payload, "sha256").hexdigest() != meta["backend_sha256"]:
+                raise ValueError("Backend checksum mismatch")
         with ZipFile(io.BytesIO(archive.read("runtime/backend.zip"))) as backend:
-            for source in (ROOT / "backend").glob("*.py"):
-                if not source.name.startswith(("test_", "smoke_", "diagnose_")):
-                    if normalize(backend.read(source.name)) != normalize(source.read_bytes()):
-                        raise ValueError("XPI backend differs from source: " + source.name)
+            sources = {source.relative_to(BACKEND).as_posix(): source for source in backend_runtime_files()}
+            if sorted(backend.namelist()) != sorted([*sources, "LICENSE"]):
+                raise ValueError("XPI backend has missing or unexpected files")
+            for name, source in sources.items():
+                if normalize(backend.read(name)) != normalize(source.read_bytes()):
+                    raise ValueError("XPI backend differs from source: " + name)
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     return {"id":"xpi_integrity","status":"passed","sha256":digest}

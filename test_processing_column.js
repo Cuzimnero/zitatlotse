@@ -20,7 +20,25 @@ const vm = require("node:vm");
         EMPTY:{attachment_key:"EMPTY",chunks:0,file_size:100,file_mtime:1000}};
     const context = vm.createContext({
         setTimeout:cb=>{timers.push(cb);return timers.length;},clearTimeout(){},clearInterval(){},
-        IOUtils:{stat:async path=>({size:path.includes("MOVED")?101:100,lastModified:1000000})},
+        PathUtils:{join:(...parts)=>parts.join("/")},
+        Components:{interfaces:{},classes:{"@mozilla.org/process/environment;1":{
+            getService:()=>({get:name=>name==="USERPROFILE"?"/test":""}),
+        }}},
+        IOUtils:{exists:async()=>true,stat:async path=>({size:path.includes("MOVED")?101:100,lastModified:1000000})},
+        ChromeUtils:{importESModule:()=>({Sqlite:{openConnection:async options=>{
+            assert.equal(options.readOnly,true);
+            assert.equal(options.path,"/test/.zitatlotse/backend/data/quotes.sqlite");
+            const row = value => ({getResultByName:name=>value[name]});
+            return {close:async()=>{},execute:async (sql, params)=>{
+                if (sql.startsWith("PRAGMA")) return [row({name:"embedding_blob"})];
+                assert.match(sql,/FROM documents d WHERE d.library_id=\?/);
+                const [libraryID,...keys] = params;
+                requests.push({libraryID,keys});
+                if (hold) await hold;
+                if (fail) throw new Error("offline");
+                return libraryID===1?keys.map(key=>serverRecords[key]).filter(Boolean).map(row):[];
+            }};
+        }}})},
         Zotero:{locale:"en-US",Prefs:{get(){}},logError:e=>errors.push(e.message),
             Items:{get:id=>items[id],getByLibraryAndKey:(lib,key)=>[parent,...Object.values(items),foreign].find(item=>item.libraryID===lib&&item.key===key)},
             getMainWindows:()=>[],getMainWindow:()=>({}),alert:(_win,_title,message)=>alerts.push(message),
@@ -28,18 +46,14 @@ const vm = require("node:vm");
             ItemTreeManager:{registerColumn:option=>{columns.push(option);return "plugin-column";},
                 unregisterColumn:key=>removed.push(key),refreshColumns:()=>refreshes++},
             HTTP:{request:async (_method,url,options)=>{
-                const payload=JSON.parse(options.body);requests.push(payload);
+                const payload=JSON.parse(options.body);
                 if(url.endsWith("/index")){
                     indexRequests.push(payload);if(indexHold)await indexHold;
                     if(failIndex)throw {status:500,message:"Synthetic indexing failure"};
                     serverRecords[payload.attachment_key]={attachment_key:payload.attachment_key,chunks:5,file_size:100,file_mtime:1000};
                     return {responseText:JSON.stringify({status:"indexed",chunks:5})};
                 }
-                assert.ok(url.endsWith("/processing/status"));
-                if(hold) await hold;
-                if(fail) throw {status:500,message:"offline"};
-                return {responseText:JSON.stringify({library_id:payload.library_id,documents:payload.library_id===1
-                    ?payload.attachment_keys.map(key=>serverRecords[key]).filter(Boolean):[]})};
+                assert.fail("Drawing the processing column must never contact or start the backend");
             }},
         },
     });

@@ -4,12 +4,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 from pathlib import Path
 from urllib.parse import urlsplit
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parent
+BACKEND = ROOT / "backend"
+BACKEND_PACKAGES = ("providers", "retrieval", "search")
 TOP_LEVEL = (
     "README.md", "LICENSE", "THIRD_PARTY.md", "CONTRIBUTING.md",
     "SECURITY.md", ".gitignore", ".gitattributes", "package.py",
@@ -22,12 +25,25 @@ PLUGIN = (
     "search-mascot.webp", "search-meadow.webp",
     "locale/de-DE/zitatfinder.ftl", "locale/en-US/zitatfinder.ftl",
 )
+RUNTIME_ASSET = "windows-x64-runtime.zip"
+RELEASES_URL = "https://github.com/Cuzimnero/zitatlotse/releases/download"
 
 
 def sha256_file(path: Path) -> str:
     """Hash large runtime archives without loading them into RAM."""
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def packaged_bootstrap(metadata: dict, setup_script: str) -> bytes:
+    # Zotero already loads bootstrap.js at add-on startup. Reuse that loaded
+    # code instead of opening a separate JAR resource during the first search.
+    placeholder = "const BUNDLED_RUNTIME = null;"
+    source = (ROOT / "plugin" / "bootstrap.js").read_text(encoding="utf-8")
+    if source.count(placeholder) != 1:
+        raise ValueError("Expected one bundled runtime placeholder in bootstrap.js")
+    runtime = json.dumps({"manifest": metadata, "setupScript": setup_script})
+    return source.replace(placeholder, f"const BUNDLED_RUNTIME = {runtime};", 1).encode("utf-8")
 
 
 def validate_manifest(manifest):
@@ -46,12 +62,23 @@ def validate_manifest(manifest):
         raise ValueError("strict_min_version cannot contain a wildcard")
 
 
+def backend_runtime_files():
+    files = [BACKEND / name for name in ("launcher.py", "server.py", "settings.py", "diagnostics.py", "requirements.txt")]
+    for package in BACKEND_PACKAGES:
+        folder = BACKEND / package
+        if not (folder / "__init__.py").is_file():
+            raise ValueError(f"Missing backend package: {package}")
+        files.extend(folder.glob("*.py"))
+    return sorted(files)
+
+
 def source_files():
     """Only public source locations; never descend into backend/data or venvs."""
     files = [ROOT / name for name in TOP_LEVEL]
     files += [ROOT / "plugin" / name for name in PLUGIN]
-    files += list((ROOT / "backend").glob("*.py"))
-    files += [ROOT / "backend" / "requirements.txt"]
+    files += backend_runtime_files()
+    files += list((BACKEND / "tests").glob("*.py"))
+    files += list((BACKEND / "tools").glob("*.py"))
     files += [file for file in (ROOT / "docs").rglob("*")
               if file.is_file() and file.suffix.lower() in {".md", ".png", ".svg"}]
     files += [file for file in (ROOT / ".github").rglob("*")
@@ -63,7 +90,7 @@ def source_files():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
-    parser.add_argument("--runtime", type=Path, default=ROOT / "dist" / "windows-x64-runtime.zip")
+    parser.add_argument("--runtime", type=Path, default=ROOT / "dist" / RUNTIME_ASSET)
     parser.add_argument("--source-only", action="store_true", help="Build source without an installable XPI")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -84,29 +111,32 @@ def main():
             raise SystemExit("Runtime bundle checksum/platform mismatch")
         backend_zip = args.output / "backend-payload.zip"
         with ZipFile(backend_zip, "w", ZIP_DEFLATED) as archive:
-            for file in sorted((ROOT / "backend").glob("*.py")):
-                # Diagnostics and model/provider smoke tests belong in the source archive.
-                if not file.name.startswith(("test_", "smoke_", "diagnose_")):
-                    archive.write(file, file.name)
-            archive.write(ROOT / "backend" / "requirements.txt", "requirements.txt")
+            for file in backend_runtime_files():
+                archive.write(file, file.relative_to(BACKEND).as_posix())
             archive.write(ROOT / "LICENSE", "LICENSE")
         metadata = {"version": version, "platform":"win-x64", "runtime_sha256":runtime_hash,
+                    "runtime_url":f"{RELEASES_URL}/v{version}/{RUNTIME_ASSET}",
+                    "runtime_size":args.runtime.stat().st_size,
                     "backend_sha256":sha256_file(backend_zip),
                     "python_version":runtime_meta["python_version"]}
+        setup_script = (ROOT / "runtime" / "setup.ps1").read_bytes()
         xpi = args.output / f"Zitatlotse-{version}.xpi"
         with ZipFile(xpi, "w", ZIP_DEFLATED) as archive:
             for name in PLUGIN:
-                archive.write(ROOT / "plugin" / name, name)
-            archive.write(ROOT / "runtime" / "setup.ps1", "runtime/setup.ps1")
-            archive.write(args.runtime, "runtime/python.zip", compress_type=ZIP_STORED)
+                if name == "bootstrap.js":
+                    archive.writestr(name, packaged_bootstrap(metadata, setup_script.decode("utf-8")))
+                else:
+                    archive.write(ROOT / "plugin" / name, name)
+            archive.writestr("runtime/setup.ps1", setup_script)
             archive.write(backend_zip, "runtime/backend.zip", compress_type=ZIP_STORED)
             archive.writestr("runtime/manifest.json", json.dumps(metadata, indent=2))
             archive.write(ROOT / "THIRD_PARTY.md", "THIRD_PARTY.md")
         artifacts.append(xpi)
-        if corresponding_source.resolve().parent != args.output.resolve():
-            import shutil
-            shutil.copyfile(corresponding_source, args.output / corresponding_source.name)
-        artifacts.append(args.output / corresponding_source.name)
+        for asset, name in ((args.runtime, RUNTIME_ASSET), (corresponding_source, corresponding_source.name)):
+            destination = args.output / name
+            if asset.resolve() != destination.resolve():
+                shutil.copyfile(asset, destination)
+            artifacts.append(destination)
     source = args.output / f"Zitatlotse-{version}-source.zip"
     with ZipFile(source, "w", ZIP_DEFLATED) as archive:
         for file in source_files():

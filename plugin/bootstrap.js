@@ -1,8 +1,23 @@
 const PLUGIN_ID = "quote-search@local.example";
+const BUNDLED_RUNTIME = null;
 const ASSISTANT_VISIBILITY_PREF = "extensions.zitatlotse.showSidebarAssistant";
+const ASSISTANT_MOVE_PREF = "extensions.zitatlotse.moveSidebarAssistant";
+const ASSISTANT_POSITION_PREF = "extensions.zitatlotse.sidebarAssistantPosition";
 const SEARCH_TIME_PREF = "extensions.zitatlotse.showSearchTime";
 const RAG_TIME_PREF = "extensions.zitatlotse.showRagTime";
 const API_TIME_PREF = "extensions.zitatlotse.showApiTime";
+const STATISTICS_PREF = "extensions.zitatlotse.saveStatistics";
+const STATISTICS_LIMIT = 5000;
+const DEFAULT_TOKEN_PRICES = {
+    // DeepSeek USD per million tokens, peak rates without cache discounts.
+    // https://api-docs.deepseek.com/quick_start/pricing/
+    "deepseek:deepseek-flash": {input:0.30, output:1.20},
+    "deepseek:deepseek-v4-flash": {input:0.30, output:1.20},
+    "deepseek:deepseek-v4-pro": {input:1.32, output:3.96},
+};
+let statisticsWrites = Promise.resolve();
+let statisticsGeneration = 0;
+const statisticsListeners = new Set();
 const API_PROVIDERS = {openai:"OpenAI", anthropic:"Anthropic", deepseek:"DeepSeek"};
 const CHATGPT_USAGE = "https://chatgpt.com/settings/usage";
 const CHATGPT_LIMIT = "subscription_sharing_usage_limit_exceeded";
@@ -20,7 +35,6 @@ const MODEL_SUGGESTIONS = {
 const HTML = "http://www.w3.org/1999/xhtml";
 const XUL = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
 let registeredSection;
-let observerID;
 let registeredProcessingColumn;
 let processingRefreshTimer;
 let processingFetchTimer;
@@ -33,13 +47,14 @@ const processingChildLoads = new Set();
 const processingRowJobs = new Set();
 let pluginRoot;
 let serviceLaunchPromise;
+let serviceStopPromise;
+let serviceSetupProcess;
 let serviceProcess;
-let runtimeMetadataPromise;
-let serviceHeartbeat;
 let serviceStopping = false;
-let runtimeState = {phase:"checking", percent:0, error:""};
+let clientDiagnosticWrites = Promise.resolve();
+let runtimeState = {phase:"idle", percent:0, error:""};
+let runtimeSetupDeferred = false;
 const runtimeListeners = new Set();
-let lastPanelCloseAt = 0;
 let knownEmbeddingModel = "";
 let mascotModelAccess = "local";
 let activeAIProvider = "none";
@@ -67,10 +82,75 @@ function beginSearch(state) {
     state.searchFinishedAt = null;
     state.ragTiming = null;
     state.apiTiming = null;
+    state.statisticsGeneration = Zotero.Prefs.get(STATISTICS_PREF, true) === true ? statisticsGeneration : null;
 }
 
 function searchClock() {
     return globalThis.performance?.now() ?? Date.now();
+}
+
+function statisticsPath() {
+    return PathUtils.join(PathUtils.profileDir, "zitatlotse-statistics.json");
+}
+
+async function readStatistics() {
+    const path = statisticsPath();
+    if (!await IOUtils.exists(path)) return {version:1, searches:[], prices:{}};
+    const data = await IOUtils.readJSON(path);
+    if (data.version !== 1 || !Array.isArray(data.searches) || !data.prices || typeof data.prices !== "object") {
+        throw new Error(ui("Die Statistikdatei hat ein unbekanntes Format.", "The statistics file has an unknown format."));
+    }
+    return data;
+}
+
+function updateStatistics(update) {
+    const writing = statisticsWrites.then(async () => {
+        const data = await readStatistics();
+        if (update(data) === false) return;
+        const path = statisticsPath();
+        await IOUtils.writeJSON(path, data, {tmpPath:path + ".tmp"});
+        for (const listener of statisticsListeners) listener();
+    });
+    statisticsWrites = writing.catch(error => Zotero.logError(error));
+    return writing;
+}
+
+function statisticsDay(date = new Date()) {
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+
+function statisticsCount(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function statisticsTiming(data) {
+    const requests = statisticsCount(data?.requests);
+    return requests && Number.isFinite(data?.average_ms) && data.average_ms >= 0
+        ? {requests, total_ms:data.average_ms * requests} : {requests:0, total_ms:0};
+}
+
+function statisticsUsage(usage) {
+    return {input_tokens:statisticsCount(usage?.input_tokens), output_tokens:statisticsCount(usage?.output_tokens),
+        calls:statisticsCount(usage?.calls), reported_calls:statisticsCount(usage?.reported_calls)};
+}
+
+function saveSearchStatistics(libraryID, mode, state, completed) {
+    const generation = state.statisticsGeneration;
+    const enabled = () => generation === statisticsGeneration && Zotero.Prefs.get(STATISTICS_PREF, true) === true;
+    if (!enabled()) return;
+    const models = Object.values(state.usage?.models || {}).filter(item =>
+        (Object.hasOwn(API_PROVIDERS, item?.provider) || ["ollama", "chatgpt"].includes(item?.provider)) &&
+        typeof item.model === "string" && /^[a-zA-Z0-9_./:+-]{0,160}$/.test(item.model))
+        .map(item => ({provider:item.provider, model:item.model, ...statisticsUsage(item)}));
+    const row = {day:statisticsDay(), libraryID, mode, completed,
+        elapsed_ms:Math.max(0, state.searchFinishedAt - state.searchStartedAt),
+        rag:statisticsTiming(state.ragTiming), api:statisticsTiming(state.apiTiming),
+        usage:statisticsUsage(state.usage), models};
+    updateStatistics(data => {
+        if (!enabled()) return false;
+        data.searches.push(row);
+        if (data.searches.length > STATISTICS_LIMIT) data.searches.splice(0, data.searches.length - STATISTICS_LIMIT);
+    });
 }
 
 function searchTimingLabel(state) {
@@ -154,8 +234,7 @@ function uiLang() {
     return /^de(?:-|$)/i.test(Zotero.locale || "") ? "de" : "en";
 }
 
-function confirmEmbeddingChange(label, description = "") {
-    let win = Zotero.getMainWindow();
+function confirmEmbeddingChange(label, description = "", win = Zotero.getMainWindow()) {
     let title = ui("Embedding-Modell wechseln", "Change embedding model");
     let message = ui("Wollen Sie Ihre Datenbank auf das neue Modell aktualisieren?", "Do you want to update your database to the new model?") +
         "\n\n" + label + (description ? "\n" + description : "") + "\n\n" + ui(
@@ -177,11 +256,14 @@ function modelForProvider(provider, currentModel, providerChanged = false) {
 
 function isConnectionFailure(error) {
     let status = error?.status ?? error?.xmlhttp?.status;
-    let message = error?.message || String(error);
-    return status === 0 || (status == null &&
-        !/\b(?:HTTP|status code)\s*[45]\d\d\b/i.test(message)) ||
-        /status code 0|Verbindung zum Server|connection refused|NS_ERROR_CONNECTION_REFUSED|could not connect|networkerror/i
-        .test(message);
+    if (status != null) return status === 0;
+    return /status code 0|Verbindung zum Server|connection (?:refused|reset|aborted)|NS_ERROR_(?:CONNECTION_REFUSED|NET_RESET|NET_TIMEOUT)|could not connect|networkerror|request timed out/i
+        .test(error?.message || String(error));
+}
+
+function isServiceTimeout(error) {
+    const status = error?.status ?? error?.xmlhttp?.status;
+    return (!status || status === 0) && /request timed out|NS_ERROR_NET_TIMEOUT/i.test(error?.message || "");
 }
 
 function updateRuntimeState(state) {
@@ -191,7 +273,13 @@ function updateRuntimeState(state) {
 
 function runtimeMessage(state) {
     const messages = {
+        idle: ui("Der Suchdienst startet mit deiner nächsten Suchfrage.", "The search service starts with your next question."),
+        stopping: ui("Suchdienst wird beendet …", "Stopping the search service…"),
+        sleeping: ui("Suchdienst beendet. Eine neue Frage weckt ihn.", "Search service stopped. Send a new question to wake it."),
+        unresponsive: ui("Der Suchdienst hat nicht rechtzeitig geantwortet.", "The search service did not respond in time."),
         checking: ui("Lokale Laufzeit wird geprüft …", "Checking local runtime…"),
+        "setup-required": ui("Wähle „Suchdienst prüfen“, um die lokale Laufzeit einzurichten.", "Select ‘Check service’ to set up the local runtime."),
+        downloading: ui("Python-Laufzeit wird heruntergeladen …", "Downloading the Python runtime…"),
         extracting: ui("Lokaler Suchdienst wird eingerichtet …", "Setting up local search…"),
         verifying: ui("Lokale Laufzeit wird überprüft …", "Verifying local runtime…"),
         starting: ui("Lokaler Suchdienst startet …", "Starting local search…"),
@@ -201,35 +289,27 @@ function runtimeMessage(state) {
     return messages[state.phase] || messages.checking;
 }
 
-async function readBundledText(relativePath) {
-    let url = pluginRoot + relativePath;
-    // Installed XPI names contain @. Zotero.HTTP inspects nsIURI.username and
-    // fails on these jar: URIs before runtime setup can even be launched.
-    return Zotero.File.getResourceAsync(url);
-}
-
-async function bundledRuntimeMetadata() {
-    // Unpacked developer/test builds can still use an existing installation.
-    if (!pluginRoot) return null;
-    if (!runtimeMetadataPromise) runtimeMetadataPromise = (async () => {
-        let data = JSON.parse(await readBundledText("runtime/manifest.json"));
-        if (data.platform !== "win-x64" || !/^[a-f0-9]{64}$/.test(data.runtime_sha256) ||
-            !/^[a-f0-9]{64}$/.test(data.backend_sha256) || !/^\d+\.\d+\.\d+$/.test(data.version))
-            throw new Error("Invalid bundled runtime manifest");
-        return data;
-    })();
-    try { return await runtimeMetadataPromise; }
-    catch (error) {
-        // A transient local read error must not poison every later retry.
-        runtimeMetadataPromise = undefined;
-        throw error;
-    }
-}
-
 function localFile(path) {
     let file = Components.classes["@mozilla.org/file/local;1"].createInstance(Components.interfaces.nsIFile);
     file.initWithPath(path);
     return file;
+}
+
+function serviceEnvironment() {
+    return Components.classes["@mozilla.org/process/environment;1"].getService(Components.interfaces.nsIEnvironment);
+}
+
+function serviceRoots(environment) {
+    return [["USERPROFILE", ".zitatlotse"], ["LOCALAPPDATA", "Zitatlotse"]]
+        .map(([variable, folder]) => {
+            const base = environment.get(variable);
+            return base && PathUtils.join(base, folder);
+        })
+        .filter(Boolean);
+}
+
+function requireServiceAvailable() {
+    if (serviceStopping) throw new Error(ui("Zitatlotse wird beendet.", "Zitatlotse is shutting down."));
 }
 
 function launchProcess(executable, args, observer = {observe() {}}) {
@@ -246,7 +326,9 @@ function launchProcess(executable, args, observer = {observe() {}}) {
 }
 
 async function readServiceHealth() {
-    let response = await Zotero.HTTP.request("GET", BASE + "/health", {timeout:1500});
+    let response = await serviceHTTP("GET", "/health", {
+        timeout:1500, noCache:true, errorDelayMax:0, noRetryOnThrottle:true,
+    });
     let health = JSON.parse(response.responseText);
     if (health.ok !== true || health.service !== "zitatlotse") {
         let error = new Error(ui("Port 8765 wird von einem anderen Programm verwendet.", "Port 8765 is used by another application."));
@@ -257,76 +339,105 @@ async function readServiceHealth() {
     return health;
 }
 
+async function selectRuntimeSource(metadata) {
+    const parent = Zotero.getMainWindows().find(win => !win.closed && win.browsingContext);
+    if (!parent) {
+        runtimeSetupDeferred = true;
+        throw new Error(runtimeMessage({phase:"setup-required"}));
+    }
+    const prompt = Services.prompt;
+    const flags = prompt.BUTTON_TITLE_IS_STRING *
+        (prompt.BUTTON_POS_0 + prompt.BUTTON_POS_1 + prompt.BUTTON_POS_2) + prompt.BUTTON_POS_1_DEFAULT;
+    const size = Math.round(metadata.runtime_size / 1000000);
+    const choice = prompt.confirmEx(parent, "Zitatlotse", ui(
+        `Die lokale Suche benötigt die Python-Laufzeit. Zitatlotse kann sie von GitHub herunterladen (${size} MB) oder aus einer vorhandenen ZIP installieren. Vor der Installation wird die SHA-256-Prüfsumme geprüft.`,
+        `Local search needs the Python runtime. Zitatlotse can download it from GitHub (${size} MB) or install it from a local ZIP. It verifies the SHA-256 checksum before installation.`),
+        flags, ui("Herunterladen", "Download"), ui("Später", "Later"), ui("ZIP auswählen", "Choose ZIP"), null, {});
+    if (choice === 0) return ["-DownloadRuntime"];
+    if (choice === 2) {
+        const picker = Components.classes["@mozilla.org/filepicker;1"].createInstance(Components.interfaces.nsIFilePicker);
+        picker.init(parent.browsingContext, ui("Python-Laufzeit auswählen", "Choose the Python runtime"), picker.modeOpen);
+        picker.appendFilter("ZIP", "*.zip");
+        const result = await new Promise(resolve => picker.open(resolve));
+        if (result === picker.returnOK && picker.file?.path) return ["-RuntimeArchive", picker.file.path];
+    }
+    throw new Error(runtimeMessage({phase:"setup-required"}));
+}
+
 async function prepareBundledRuntime(metadata, environment) {
-    environment.set?.("ZQS_PORT", String(SERVICE_PORT));
     let root = PathUtils.join(environment.get("USERPROFILE"), ".zitatlotse");
     await IOUtils.makeDirectory(root, {ignoreExisting:true});
     let statusPath = PathUtils.join(root, "setup-state-" + metadata.version + ".json");
     let setupPath = PathUtils.join(root, "setup-" + metadata.version + ".ps1");
-    let marker;
-    try { marker = await IOUtils.readJSON(PathUtils.join(root, "installation.json")); } catch (_) {}
     let expectedExecutable = PathUtils.join(root, "runtime", metadata.runtime_sha256.slice(0,16), "pythonw.exe");
     let expectedLauncher = PathUtils.join(root, "backend", "launcher.py");
-    if (marker?.runtime_sha256 === metadata.runtime_sha256 && marker?.backend_sha256 === metadata.backend_sha256 &&
-        marker.executable?.toLowerCase() === expectedExecutable.toLowerCase() &&
-        marker.launcher?.toLowerCase() === expectedLauncher.toLowerCase() &&
-        await IOUtils.exists(marker.executable) && await IOUtils.exists(marker.launcher)) {
-        updateRuntimeState({phase:"starting", percent:90, error:""});
-        serviceProcess = launchProcess(localFile(marker.executable), [marker.launcher, "--supervise"]);
-        return;
+    const installedRuntime = async () => {
+        let marker;
+        try { marker = await IOUtils.readJSON(PathUtils.join(root, "installation.json")); } catch (_) { return null; }
+        return marker?.runtime_sha256 === metadata.runtime_sha256 && marker?.backend_sha256 === metadata.backend_sha256 &&
+            marker.executable?.toLowerCase() === expectedExecutable.toLowerCase() &&
+            marker.launcher?.toLowerCase() === expectedLauncher.toLowerCase() &&
+            await IOUtils.exists(marker.executable) && await IOUtils.exists(marker.launcher) ? marker : null;
+    };
+    const installed = await installedRuntime();
+    if (installed) return installed;
+    let runtimeArgs = [];
+    if (metadata.runtime_url) {
+        const runtimeFolder = PathUtils.join(root, "runtime", metadata.runtime_sha256.slice(0,16));
+        let complete;
+        try { complete = await IOUtils.readUTF8(PathUtils.join(runtimeFolder, ".complete")); } catch (_) {}
+        if (complete !== metadata.runtime_sha256 || !await IOUtils.exists(expectedExecutable) ||
+            !await IOUtils.exists(PathUtils.join(runtimeFolder, "python.exe"))) {
+            runtimeArgs = await selectRuntimeSource(metadata);
+            requireServiceAvailable();
+        }
     }
-    await IOUtils.writeUTF8(setupPath, await readBundledText("runtime/setup.ps1"));
-    await IOUtils.writeJSON(statusPath, {phase:"extracting", percent:2, error:""});
     let uri = Services.io.newURI(pluginRoot);
     let addonPath = uri.scheme === "jar"
         ? uri.QueryInterface(Components.interfaces.nsIJARURI).JARFile.QueryInterface(Components.interfaces.nsIFileURL).file.path
         : uri.QueryInterface(Components.interfaces.nsIFileURL).file.path;
+    if (!await IOUtils.exists(addonPath)) throw new Error(ui(
+        "Die installierte Zitatlotse-Datei fehlt. Bitte die aktuelle XPI erneut in Zotero installieren.",
+        "The installed Zitatlotse file is missing. Reinstall the current XPI in Zotero."));
+    await IOUtils.writeUTF8(setupPath, BUNDLED_RUNTIME.setupScript);
+    await IOUtils.writeJSON(statusPath, {phase:"extracting", percent:2, error:""});
     let powershell = localFile(PathUtils.join(environment.get("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
     let done = false, exitCode;
-    serviceProcess = launchProcess(powershell, ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+    requireServiceAvailable();
+    serviceSetupProcess = launchProcess(powershell, ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
         "-ExecutionPolicy", "Bypass", "-File", setupPath, "-AddonPath", addonPath,
-        "-InstallRoot", root, "-StatusPath", statusPath, "-Port", String(SERVICE_PORT)], {observe(subject, topic) {
+        "-InstallRoot", root, "-StatusPath", statusPath, "-PrepareOnly", ...runtimeArgs], {observe(subject, topic) {
             done = true;
             exitCode = topic === "process-finished" ? (subject.QueryInterface?.(Components.interfaces.nsIProcess) || subject).exitValue : -1;
         }});
-    const setupDeadline = Date.now() + 600000;
-    let startingDeadline;
-    for (let attempt = 0; attempt < 1200 && Date.now() < setupDeadline; attempt++) {
-        if (serviceStopping) return;
+    const setupDeadline = Date.now() + 900000;
+    for (let attempt = 0; attempt < 1800 && Date.now() < setupDeadline; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 500));
+        requireServiceAvailable();
         let state;
         try { state = await IOUtils.readJSON(statusPath); } catch (_) {}
-        if (state) updateRuntimeState(state);
-        if (["starting", "ready"].includes(state?.phase) && !startingDeadline)
-            startingDeadline = Date.now() + 60000;
-        // nsIProcess can delay the installer-exit callback while a background
-        // child keeps running. The actual current worker is the readiness gate;
-        // waiting for the callback blocks every settings/index request as well.
-        try {
-            let health = await readServiceHealth();
-            if (health.version === metadata.version) return;
-        } catch (error) {
-            if (!isConnectionFailure(error)) throw error;
+        if (state?.phase === "ready") {
+            const prepared = await installedRuntime();
+            if (prepared) return prepared;
         }
+        if (state) updateRuntimeState(state);
         if (state?.phase === "failed") throw new Error(state.error);
-        if (startingDeadline && Date.now() >= startingDeadline) throw new Error(ui(
-            "Der Suchdienst antwortet nach dem Start nicht. Details stehen unter backend\\data\\service.log. Bitte „Suchdienst prüfen“ erneut wählen.",
-            "The search service is not responding after startup. See backend\\data\\service.log. Select ‘Check service’ to retry."));
-        if (done) {
-            if (exitCode !== 0) throw new Error(state?.error || ui(
+        if (done && exitCode !== 0) {
+            throw new Error(state?.error || ui(
                 "Die lokale Einrichtung konnte nicht abgeschlossen werden. Bitte „Suchdienst prüfen“ erneut wählen.",
                 "Local setup could not complete. Select ‘Check service’ to retry."));
-            return;
         }
     }
+    if (serviceSetupProcess.isRunning) serviceSetupProcess.kill();
     throw new Error(ui("Die lokale Einrichtung dauert zu lange. Bitte „Suchdienst prüfen“ erneut wählen.",
         "Local setup timed out. Select ‘Check service’ to retry."));
 }
 
 async function ensureLocalService() {
+    requireServiceAvailable();
     if (serviceLaunchPromise) return serviceLaunchPromise;
     serviceLaunchPromise = (async () => {
-        let metadata = await bundledRuntimeMetadata();
+        const metadata = BUNDLED_RUNTIME?.manifest;
         try {
             let health = await readServiceHealth();
             if (!metadata || health.version === metadata.version) {
@@ -339,31 +450,35 @@ async function ensureLocalService() {
         if (!Zotero.isWin) throw new Error(ui(
             "Automatischer Start wird derzeit nur unter Windows unterstützt.",
             "Automatic startup is currently supported on Windows only."));
-        let environment = Components.classes["@mozilla.org/process/environment;1"]
-            .getService(Components.interfaces.nsIEnvironment);
-        if (metadata) await prepareBundledRuntime(metadata, environment);
-        else {
-        let roots = [[environment.get("USERPROFILE"), ".zitatlotse"],
-            [environment.get("LOCALAPPDATA"), "Zitatlotse"]];
-        let executable, launcher;
-        for (let [base, folder] of roots) {
-            if (!base) continue;
-            let file = Components.classes["@mozilla.org/file/local;1"].createInstance(Components.interfaces.nsIFile);
-            file.initWithPath(base);
-            for (let part of [folder, "backend", ".venv", "Scripts", "pythonw.exe"]) file.append(part);
-            let script = Components.classes["@mozilla.org/file/local;1"].createInstance(Components.interfaces.nsIFile);
-            script.initWithPath(base);
-            for (let part of [folder, "backend", "launcher.py"]) script.append(part);
-            if (file.exists() && script.exists()) { executable = file; launcher = script; break; }
+        const ownerPid = Services.appinfo.processID;
+        if (!Number.isInteger(ownerPid) || ownerPid <= 0) throw new Error(ui(
+            "Der Prozess von Zotero konnte nicht ermittelt werden.", "Could not identify the Zotero process."));
+        const environment = serviceEnvironment();
+        environment.set?.("ZQS_PORT", String(SERVICE_PORT));
+        let runtime = metadata ? await prepareBundledRuntime(metadata, environment) : null;
+        if (!metadata) {
+            for (const root of serviceRoots(environment)) {
+                const executable = PathUtils.join(root, "backend", ".venv", "Scripts", "pythonw.exe");
+                const launcher = PathUtils.join(root, "backend", "launcher.py");
+                if (await IOUtils.exists(executable) && await IOUtils.exists(launcher)) {
+                    runtime = {executable, launcher};
+                    break;
+                }
+            }
         }
-        if (!executable || !launcher) throw new Error(ui(
+        if (!runtime) throw new Error(ui(
             "Der lokale Suchdienst ist nicht vollständig installiert. Bitte Install-Zitatlotse.ps1 ausführen.",
             "The local search service is not fully installed. Please run Install-Zitatlotse.ps1."));
-        serviceProcess = launchProcess(executable, [launcher.path, "--supervise"]);
-        }
+        requireServiceAvailable();
+        updateRuntimeState({phase:"starting", percent:90, error:""});
+        const executable = localFile(runtime.executable);
+        const args = [runtime.launcher, "--supervise", "--owner-pid", String(ownerPid)];
+        serviceProcess = launchProcess(executable, args);
+        let retried = false;
         const serviceDeadline = Date.now() + 60000;
         for (let attempt = 0; attempt < 120 && Date.now() < serviceDeadline; attempt++) {
             await new Promise(resolve => setTimeout(resolve, 500));
+            requireServiceAvailable();
             try {
                 let health = await readServiceHealth();
                 if (!metadata || health.version === metadata.version) {
@@ -372,6 +487,12 @@ async function ensureLocalService() {
                 }
             } catch (error) {
                 if (!isConnectionFailure(error)) throw error;
+                if (!retried && serviceProcess.isRunning === false) {
+                    // A launcher can exit while the old service is shutting down.
+                    requireServiceAvailable();
+                    retried = true;
+                    serviceProcess = launchProcess(executable, args);
+                }
             }
         }
         throw new Error(ui(
@@ -380,26 +501,115 @@ async function ensureLocalService() {
     })();
     try { return await serviceLaunchPromise; }
     catch (error) {
+        if (serviceStopping) throw error;
         updateRuntimeState({phase:"failed", percent:0, error:error?.message || String(error)});
         let detail = new Error(error?.message || String(error));
         detail.zitatlotseStartupError = true;
         throw detail;
     }
-    finally { serviceLaunchPromise = undefined; }
+    finally {
+        serviceSetupProcess = undefined;
+        serviceLaunchPromise = undefined;
+    }
+}
+
+async function writeClientDiagnostic(record) {
+    const root = serviceRoots(serviceEnvironment())[0];
+    if (!root) return;
+    await IOUtils.makeDirectory(root, {ignoreExisting:true});
+    const path = PathUtils.join(root, "client-diagnostics.jsonl");
+    const append = await IOUtils.exists(path) && (await IOUtils.stat(path)).size < 256 * 1024;
+    await IOUtils.writeUTF8(path, JSON.stringify({time:new Date().toISOString(),...record}) + "\n",
+        {mode:append ? "append" : "overwrite"});
+}
+
+async function serviceHTTP(method, path, options = {}) {
+    const trace = globalThis.crypto?.randomUUID?.().replace(/-/g, "");
+    const started = Date.now();
+    const headers = {...options.headers};
+    if (trace) headers["X-Zitatlotse-Request-Id"] = trace;
+    try {
+        return await Zotero.HTTP.request(method, BASE + path, {...options, headers});
+    } catch (error) {
+        const route = path.split("?")[0];
+        const timeout = isServiceTimeout(error);
+        if (route !== "/health" || timeout) {
+            const record = {event:"http_error", trace, path:route, method,
+                elapsed_ms:Date.now()-started, timeout_ms:options.timeout,
+                status:error?.status ?? error?.xmlhttp?.status ?? null,
+                reason:timeout ? "timeout" : isConnectionFailure(error) ? "connection" : "http_error",
+            };
+            const writing = clientDiagnosticWrites.then(() => writeClientDiagnostic(record));
+            clientDiagnosticWrites = writing.catch(() => {});
+            await clientDiagnosticWrites;
+        }
+        throw error;
+    }
 }
 
 async function serviceRequest(method, path, options) {
+    requireServiceAvailable();
     // Wait for first-install/update preparation even if an older worker still responds.
     if (serviceLaunchPromise) await serviceLaunchPromise;
-    try {
-        return await Zotero.HTTP.request(method, BASE + path, options);
-    } catch (error) {
-        if (!isConnectionFailure(error)) throw serviceError(error);
-        try { await ensureLocalService(); }
-        catch (startError) { throw serviceError(startError); }
-        try { return await Zotero.HTTP.request(method, BASE + path, options); }
-        catch (retryError) { throw serviceError(retryError); }
+    requireServiceAvailable();
+    if (serviceStopPromise || runtimeState.phase === "sleeping")
+        throw Object.assign(new Error(runtimeMessage({phase:"sleeping"})), {code:"local_service_unavailable"});
+    return serviceHTTP(method, path, {...options, noCache:true, errorDelayMax:0, noRetryOnThrottle:true});
+}
+
+async function startSearchService() {
+    if (serviceStopPromise) await serviceStopPromise.catch(() => {});
+    await ensureLocalService();
+}
+
+function autoStartSearchService() {
+    if (!serviceStopping && !serviceStopPromise && runtimeState.phase !== "sleeping") {
+        if (!serviceLaunchPromise) updateRuntimeState({phase:"checking", percent:0, error:""});
+        ensureLocalService().catch(error => Zotero.logError(error));
     }
+}
+
+function confirmStopFromMenu(win) {
+    if (serviceStopPromise || runtimeState.phase === "sleeping") return;
+    const message = ui("Suchdienst beenden? Laufende Suchen werden unterbrochen.",
+        "Stop the search service? This interrupts any running searches.");
+    if (typeof Services !== "undefined" ? Services.prompt.confirm(win, "Zitatlotse", message) : win.confirm(message)) {
+        return stopLocalService().catch(error => Zotero.logError(error));
+    }
+}
+
+async function stopLocalService() {
+    if (serviceStopPromise) return serviceStopPromise;
+    serviceStopPromise = (async () => {
+        await serviceLaunchPromise?.catch(() => {});
+        requireServiceAvailable();
+        updateRuntimeState({phase:"stopping", percent:0, error:""});
+        try {
+            await Zotero.HTTP.request("POST", BASE + "/service/stop", {
+                headers:{"Content-Type":"application/json","X-Zitatlotse-Client":"1"},
+                body:"{}", timeout:2500, errorDelayMax:0, noRetryOnThrottle:true,
+            });
+        } catch (error) {
+            if (!isConnectionFailure(error)) throw error;
+            // Closing the owned supervisor also signals the worker's control pipe.
+            if (serviceProcess?.isRunning) serviceProcess.kill();
+        }
+        for (let attempt = 0; attempt < 8; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 150));
+            try { await readServiceHealth(); }
+            catch (error) {
+                if (!isConnectionFailure(error)) throw error;
+                updateRuntimeState({phase:"sleeping", percent:0, error:""});
+                return;
+            }
+        }
+        throw new Error(ui("Der Suchdienst antwortet weiterhin.", "The search service is still responding."));
+    })();
+    try { await serviceStopPromise; }
+    catch (error) {
+        updateRuntimeState({phase:"failed", percent:0, error:error.message});
+        throw error;
+    } finally { serviceStopPromise = undefined; }
 }
 
 async function getServiceJSON(path) {
@@ -424,7 +634,6 @@ async function request(path, data, options = {}) {
 
 function serviceError(error) {
     if (error?.zitatlotseStartupError) return error;
-    let message = error?.message || String(error);
     let response = error?.xmlhttp?.responseText || error?.responseText;
     if (response) {
         try {
@@ -432,16 +641,27 @@ function serviceError(error) {
             if (detail.error) return Object.assign(new Error(detail.error), {code:detail.error_code});
         } catch (_) { /* Keep the original Zotero error. */ }
     }
+    if (isServiceTimeout(error)) {
+        return Object.assign(new Error(ui(
+            "Der Suchdienst hat nicht rechtzeitig geantwortet. Der Suchauftrag kann noch laufen.",
+            "The search service did not respond in time. The search job may still be running.")),
+            {code:"local_service_timeout"});
+    }
     if (isConnectionFailure(error)) {
-        return new Error(ui(
-            "Der lokale Suchdienst ist nicht erreichbar. Bitte „Suchdienst prüfen“ wählen; falls er nicht startet, service.log prüfen.",
-            "The local search service is unavailable. Select ‘Check service’; if it does not start, check service.log."));
+        return Object.assign(new Error(ui(
+            "Der Suchdienst antwortet nicht. Sende eine neue Suchfrage, um ihn zu starten.",
+            "The search service is not responding. Send a new question to start it.")),
+            {code:"local_service_unavailable"});
     }
     return error;
 }
 
 function selectedLibraryID(pane = Zotero.getActiveZoteroPane()) {
     return pane?.getSelectedLibraryIDs?.()?.[0] ?? pane?.getSelectedItems?.()?.[0]?.libraryID;
+}
+
+function libraryForWindow(win) {
+    return selectedLibraryID(win?.ZoteroPane ?? null) || Zotero.Libraries.userLibraryID;
 }
 
 async function collectionSearchScope(libraryID, collectionID) {
@@ -554,6 +774,8 @@ async function submitLibraryQuestion(libraryAtStart, question, {searchMode, sear
     state.messages.push({role:"user",content:question});
     state.draft = "";
     beginSearch(state);
+    let completed = false;
+    let statisticsMode = mode === "evidence" ? "evidence" : "chat";
     state.searchLanguage = searchLanguage || "auto";
     clearDocumentOverview(state);
     state.hits = null;
@@ -572,10 +794,15 @@ async function submitLibraryQuestion(libraryAtStart, question, {searchMode, sear
     state.usage = null;
     state.reviewDone = state.reviewTotal = 0;
     state.reviewBatches = null;
+    state.reviewPhase = "";
+    state.preview = "";
     state.planLimit = false;
-    state.status = ui("Durchsuche Bibliothek …", "Searching library…");
+    const checkingClaim = () => ui("KI prüft die Aussage …", "AI is checking the claim…");
+    state.status = mode === "evidence" ? checkingClaim() : ui("Durchsuche Bibliothek …", "Searching library…");
     notifySearchSession(libraryAtStart, "chat");
     try {
+        await startSearchService();
+        if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
         if (!searchLanguage) {
             let settings = await getServiceJSON("/settings");
             if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
@@ -584,30 +811,60 @@ async function submitLibraryQuestion(libraryAtStart, question, {searchMode, sear
         state.scope = await collectionSearchScope(libraryAtStart, collectionID);
         if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
         let payload = {library_id:libraryAtStart,...state.scope,message:question,history,ui_lang:uiLang(),limit:20,
-            mode,search_language:state.searchLanguage};
+            mode,search_language:state.searchLanguage,defer_positions:true,stream_preview:true};
+        if (state.statisticsGeneration === statisticsGeneration && Zotero.Prefs.get(STATISTICS_PREF, true) === true)
+            payload.collect_statistics = true;
         state.jobEndpoint = mode === "evidence" ? "/evidence" : "/chat";
         let started = await request(state.jobEndpoint + "/start", payload);
         state.jobID = started.job_id;
         let jobScope = {library_id:libraryAtStart,collection_id:state.scope.collection_id || 0,job_id:started.job_id};
         let data;
+        let missedStatus = 0;
         while (true) {
             if (!isCurrentSearchSession(libraryAtStart, "chat", state)) {
                 request(state.jobEndpoint + "/cancel", jobScope).catch(error => Zotero.logError(error));
                 return;
             }
-            let job = await request(state.jobEndpoint + "/status", jobScope);
+            let job;
+            try {
+                job = await request(state.jobEndpoint + "/status", jobScope, {timeout:5000});
+                missedStatus = 0;
+            } catch (error) {
+                const lostConnection = ["local_service_timeout", "local_service_unavailable"].includes(error.code);
+                if (!lostConnection || serviceStopping || serviceStopPromise || runtimeState.phase === "sleeping") throw error;
+                if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
+                if (++missedStatus > 3) {
+                    if (error.code === "local_service_timeout")
+                        updateRuntimeState({phase:"unresponsive", percent:0, error:""});
+                    throw error;
+                }
+                state.status = ui("Suchdienst antwortet verzögert. Die laufende Suche wird weiter geprüft …",
+                    "The search service is slow to respond. Checking the running search again…");
+                notifySearchSession(libraryAtStart, "chat", true);
+                await new Promise(resolve => setTimeout(resolve, 1500));
+                continue;
+            }
             if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
             state.activity = Array.isArray(job.activity) ? job.activity : state.activity;
             state.usage = job.usage ?? state.usage;
+            if (job.mode === "evidence") statisticsMode = "evidence";
             state.ragTiming = job.rag_timing ?? state.ragTiming;
             state.apiTiming = job.api_timing ?? state.apiTiming;
             state.reviewDone = job.completed || 0;
             state.reviewTotal = job.total || 0;
             state.reviewBatches = job.review_batches ?? state.reviewBatches;
+            state.reviewPhase = job.phase || "";
+            state.preview = job.preview || "";
             if (job.state === "complete") { data = job.result; break; }
             if (job.state === "failed" || job.state === "cancelled") throw Object.assign(
                 new Error(job.error || ui("Suche wurde zurückgesetzt.", "Search was reset.")), {code:job.error_code});
             if (job.phase === "routing") state.status = ui("KI ordnet die Frage ein …", "AI is classifying the question…");
+            else if (job.phase === "validating_claim") state.status = checkingClaim();
+            else if (job.phase === "screening" || job.phase === "confirming")
+                state.status = (job.phase === "screening"
+                    ? ui("Fundstellen prüfen", "Checking passages")
+                    : ui("Belege auswerten", "Assessing evidence")) +
+                    " · " + state.reviewDone + " / " + state.reviewTotal;
             else if (job.phase === "reviewing") state.status = (job.mode || mode) === "evidence"
                 ? ui("Geprüfte Fundstellen: ", "Passages assessed: ") + state.reviewDone + " / " + state.reviewTotal +
                     (state.reviewBatches ? " · " + state.reviewBatches.completed + " / " + state.reviewBatches.total +
@@ -615,10 +872,17 @@ async function submitLibraryQuestion(libraryAtStart, question, {searchMode, sear
                 : ui("KI wertet Fundstellen aus …", "AI is reviewing passages…");
             else state.status = ui("Durchsuche Bibliothek …", "Searching library…");
             notifySearchSession(libraryAtStart, "chat", true);
-            await new Promise(resolve => setTimeout(resolve, 1000));
+            await new Promise(resolve => setTimeout(resolve, state.preview ? 250 : 700));
         }
         if (!isCurrentSearchSession(libraryAtStart, "chat", state)) return;
+        if (data.mode === "evidence") statisticsMode = "evidence";
         let explanation = data.reply || "";
+        if (data.stop_reason === "claim_required") {
+            state.messages.push({role:"assistant",content:explanation});
+            state.status = ui("Belegsuche gestoppt. Bitte gib eine prüfbare Aussage ein.",
+                "Evidence search stopped. Please enter a testable claim.");
+            return;
+        }
         if (!data.used_ai && Object.keys(data.queries || {}).length) explanation += "\n" +
             (data.ai_configured
                 ? ui("KI derzeit nicht verfügbar: lokale Suche verwendet.",
@@ -643,19 +907,27 @@ async function submitLibraryQuestion(libraryAtStart, question, {searchMode, sear
         state.status = state.reviewed ? selectedCount + ui(" von der KI ausgewählte Zitate", " AI-selected quotes") +
             " · " + (data.total_results ?? state.hits.length) + ui(" Fundstellen", " passages")
             : state.hits.length + ui(" Fundstellen aus dieser Bibliothek angezeigt.", " passages shown from this library.");
+        completed = true;
         loadDocumentOverview(libraryAtStart, "chat", state, question, documentLanguageQueries(data));
     } catch (error) {
         if (isCurrentSearchSession(libraryAtStart, "chat", state)) {
             state.planLimit = error.code === CHATGPT_LIMIT;
+            if (["search_expired", "local_service_unavailable", "local_service_timeout"].includes(error.code) || error.zitatlotseStartupError)
+                state.draft ||= question;
             let message = state.planLimit ? ui("Das ChatGPT-Nutzungslimit wurde erreicht.", "The ChatGPT usage limit was reached.")
-                : ui("KI-Suche fehlgeschlagen: ", "AI search failed: ") + error.message;
+                : error.code === "search_expired" ? ui(
+                    "Der Suchauftrag wurde unterbrochen. Die Frage steht zum erneuten Senden im Eingabefeld.",
+                    "The search was interrupted. The question is ready to resend.")
+                    : ui("KI-Suche fehlgeschlagen: ", "AI search failed: ") + error.message;
             state.messages.push({role:"assistant",content:message});
             state.status = message;
         }
     } finally {
+        state.preview = "";
         state.searchFinishedAt = searchClock();
         state.pending = false;
         if (isCurrentSearchSession(libraryAtStart, "chat", state)) {
+            saveSearchStatistics(libraryAtStart, statisticsMode, state, completed);
             if (onComplete) onComplete();
             else notifySearchSession(libraryAtStart, "chat");
         }
@@ -673,16 +945,28 @@ function activityLabel(event) {
         case "mode_selected": return event.purpose === "evidence" ? ui("Belegsuche gewählt", "Evidence search selected")
             : ui("KI-Suche gewählt", "AI search selected");
         case "routing_fallback": return ui("Einordnung nicht verfügbar · KI-Suche verwendet", "Intent unavailable · using AI search");
-        case "tool_call": return event.tool === "finish_search" ? ui("Tool-Aufruf: Suche abschließen", "Tool call: finish search")
-            : ui("Tool-Aufruf: Bibliothek durchsuchen", "Tool call: search library") + (event.step ? " · " + event.step : "");
+        case "plan_reused": return ui("Suchanfrage bei der Einordnung erstellt", "Query planned during routing");
+        case "tool_call":
+            if (event.tool === "stop_evidence_search") return ui("Tool-Aufruf: Belegsuche stoppen", "Tool call: stop evidence search");
+            if (event.tool === "finish_search") return ui("Tool-Aufruf: Suche abschließen", "Tool call: finish search");
+            return ui("Tool-Aufruf: Bibliothek durchsuchen", "Tool call: search library") + (event.step ? " · " + event.step : "");
         case "search_started": return ui("Suchanfrage ausgeführt", "Search query submitted");
         case "search_results": return ui("Ergebnisse erhalten: ", "Results received: ") + event.count;
         case "tool_result": return ui("Tool-Ergebnisse an die KI übergeben", "Tool results returned to AI");
         case "cache_reused": return ui("Vorhandene Ergebnisse dieser Anfrage wiederverwendet", "Reused existing results for this query");
         case "retry": return ui("KI-Aufruf wird wiederholt", "Retrying AI call");
-        case "tool_rejected": return ui("Ungültiger Tool-Aufruf abgelehnt", "Invalid tool call rejected");
+        case "tool_rejected":
+            if (event.reason === "language") return ui("Tool-Aufruf mit ungültiger Suchsprache", "Tool call used an invalid search language");
+            if (event.reason === "parallel") return ui("Weiterer Suchaufruf bis zur Auswertung zurückgestellt", "Additional search call skipped pending review");
+            return ui("Ungültiger Tool-Aufruf abgelehnt", "Invalid tool call rejected");
         case "fallback": return ui("Suche mit Ersatzverfahren fortgesetzt", "Search continued with fallback method");
         case "review_started": return ui("Auswertung der Fundstellen gestartet: ", "Passage review started: ") + event.count;
+        case "screen_batch": return ui("Paket zur Vorprüfung gesendet · ", "Batch sent for screening · ") + event.count;
+        case "screen_started": return ui("Fundstellen prüfen", "Checking passages");
+        case "screen_complete": return ui("Fundstellen geprüft · ", "Passages checked · ") + event.completed + " / " + event.total;
+        case "screen_fallback": return ui("Unvollständige Antwort · Erneut zu prüfen · ", "Incomplete response · Rechecking passages · ") + event.count;
+        case "detail_started": return ui("Belege auswerten · ", "Assessing evidence · ") + event.count;
+        case "review_cached": return ui("Gespeicherte Bewertungen wiederverwendet · ", "Reused assessments · ") + event.count;
         case "review_batch": return ui("KI-Anfrage zur Belegprüfung gesendet", "AI evidence review requested") +
             (event.count ? ui(" · Paket mit ", " · Batch of ") + event.count : "");
         case "review_batch_complete": return ui("Belegpaket geprüft · ", "Evidence batch assessed · ") +
@@ -690,7 +974,9 @@ function activityLabel(event) {
         case "review_rate_limited": return ui("API-Anfragelimit erreicht · Pause ", "API request limit reached · Pausing for ") +
             event.retry_after + ui(" s · maximal ", " s · up to ") + event.count + ui(" Anfragen gleichzeitig", " concurrent requests");
         case "review_complete": return ui("Auswertung abgeschlossen", "Review complete");
-        case "complete": return ui("Suche abgeschlossen", "Search complete");
+        case "complete": return event.reason === "claim_required"
+            ? ui("Belegsuche gestoppt · Aussage fehlt", "Evidence search stopped · claim required")
+            : ui("Suche abgeschlossen", "Search complete");
         case "failed": return ui("Suche fehlgeschlagen", "Search failed");
         default: return "";
     }
@@ -741,6 +1027,37 @@ function scheduleProcessingFetch() {
     }, 50);
 }
 
+async function readIndexedAttachments(libraryID, keys) {
+    // The column reads only Zitatlotse's index. Opening Zotero or scrolling
+    // its library does not need to launch Python just to draw the checkmarks.
+    const environment = serviceEnvironment();
+    const customPath = environment.get("ZQS_DB");
+    const paths = customPath ? [customPath] : serviceRoots(environment)
+        .map(root => PathUtils.join(root, "backend", "data", "quotes.sqlite"));
+    let path;
+    for (const candidate of paths) {
+        if (await IOUtils.exists(candidate)) { path = candidate; break; }
+    }
+    if (!path) return [];
+    requireServiceAvailable();
+    const {Sqlite} = ChromeUtils.importESModule("resource://gre/modules/Sqlite.sys.mjs");
+    const db = await Sqlite.openConnection({path, readOnly:true, sharedMemoryCache:false});
+    try {
+        const columns = await db.execute("PRAGMA table_info(chunks)");
+        const hasBlob = columns.some(row => row.getResultByName("name") === "embedding_blob");
+        const embedding = hasBlob ? "length(c.embedding_blob)>0 OR c.embedding NOT IN ('','[]')"
+            : "c.embedding NOT IN ('','[]')";
+        const rows = await db.execute(
+            "SELECT d.attachment_key,d.file_mtime,d.file_size," +
+            "EXISTS (SELECT 1 FROM chunks c WHERE c.library_id=d.library_id AND c.attachment_key=d.attachment_key " +
+            "AND (" + embedding + ")) AS chunks FROM documents d WHERE d.library_id=? " +
+            "AND d.attachment_key IN (" + keys.map(() => "?").join(",") + ")",
+            [libraryID, ...keys]);
+        return rows.map(row => Object.fromEntries(
+            ["attachment_key", "file_mtime", "file_size", "chunks"].map(field => [field, row.getResultByName(field)])));
+    } finally { await db.close(); }
+}
+
 async function fetchProcessingBatch(libraryID) {
     let pending = processingPending.get(libraryID);
     if (!pending?.size || processingInFlight.has(libraryID)) return;
@@ -750,10 +1067,8 @@ async function fetchProcessingBatch(libraryID) {
     processingInFlight.add(libraryID);
     const current = (key, record) => !serviceStopping && processingRecords.get(key) === record;
     try {
-        let data = await request("/processing/status", {library_id:libraryID,
-            attachment_keys:batch.map(([, record]) => record.item.key)}, {timeout:5000});
-        if (data.library_id !== libraryID || !Array.isArray(data.documents)) throw new Error("Invalid processing status");
-        let documents = new Map(data.documents.map(record => [record.attachment_key, record]));
+        let rows = await readIndexedAttachments(libraryID, batch.map(([, record]) => record.item.key));
+        let documents = new Map(rows.map(record => [record.attachment_key, record]));
         let cursor = 0;
         const worker = async () => {
             while (cursor < batch.length) {
@@ -824,9 +1139,8 @@ function processingColumnData(item) {
     return encode({state, ready, total:states.length});
 }
 
-async function processColumnItem(value) {
+async function processColumnItem(value, win = Zotero.getMainWindow()) {
     let item = Zotero.Items.getByLibraryAndKey(value.library_id, value.item_key);
-    let win = Zotero.getMainWindow();
     if (!item || item.deleted || item.libraryID !== value.library_id) {
         await showZitatlotseNotice(win, ui("Dieser Eintrag ist nicht mehr verfügbar.", "This item is no longer available."));
         return;
@@ -1037,7 +1351,7 @@ function renderProcessingCell(_index, data, column, _first, doc) {
         "font:inherit;color:inherit;cursor:" + (button.disabled ? "wait" : "pointer") + ";";
     button.addEventListener("click", event => {
         event.preventDefault(); event.stopPropagation();
-        return processColumnItem(value).catch(error => Zotero.logError(error));
+        return processColumnItem(value, doc.defaultView || Zotero.getMainWindow()).catch(error => Zotero.logError(error));
     });
     button.addEventListener("dblclick", event => { event.preventDefault(); event.stopPropagation(); });
     cell.appendChild(button);
@@ -1165,7 +1479,7 @@ function citationForHit(hit, styleID) {
     } finally { engine.free(); }
 }
 
-async function openQuoteInPDF(hit, onOpened = () => {}, canJumpToHighlight) {
+async function openQuoteInPDF(hit, onOpened = () => {}, canJumpToHighlight, ownerWindow = Zotero.getMainWindow?.()) {
     let attachment = Zotero.Items.getByLibraryAndKey(hit.library_id, hit.attachment_key);
     if (!attachment || !attachment.isAttachment()) throw new Error(ui(
         "PDF-Anhang in dieser Bibliothek nicht gefunden.", "PDF attachment not found in this library."));
@@ -1190,16 +1504,19 @@ async function openQuoteInPDF(hit, onOpened = () => {}, canJumpToHighlight) {
     }
     let location = position?.rects?.length ? {position} : {pageIndex};
     // A manually opened PDF remains usable while its exact position is resolved.
-    let reader = await Zotero.Reader.open(attachment.id, location, {openInBackground:false, preventJumpback:true});
+    let reader = await Zotero.Reader.open(attachment.id, location, {
+        openInBackground:false, preventJumpback:true, window:ownerWindow,
+    });
     onOpened();
     if (!canJumpToHighlight) await locate();
     location = position?.rects?.length ? {position} : {pageIndex};
     // New or unloaded tabs must finish initialization before spotlight navigation.
     for (let attempt = 0; !reader && attempt < 40; attempt++) {
-        let selected = Zotero.getMainWindow()?.Zotero_Tabs?.selectedID;
+        let selected = (ownerWindow || Zotero.getMainWindow?.())?.Zotero_Tabs?.selectedID;
         reader = Zotero.Reader.getByTabID?.(selected);
         if (reader?.itemID !== attachment.id) reader = Zotero.Reader._readers?.find(
-            candidate => candidate.itemID === attachment.id && !candidate._isTabClosed);
+            candidate => candidate.itemID === attachment.id && !candidate._isTabClosed &&
+                (!ownerWindow || !candidate._window || candidate._window === ownerWindow));
         if (!reader && (Zotero.Reader.getByTabID || Zotero.Reader._readers)) await new Promise(resolve => setTimeout(resolve, 100));
         else if (!reader) break;
     }
@@ -1291,30 +1608,143 @@ function addWavingMascot(parent) {
     return character;
 }
 
+function addMascotPart(parent, part) {
+    let layer = element(parent.ownerDocument, "span");
+    layer.classList.add("zqs-mascot-" + part);
+    parent.append(layer);
+    return layer;
+}
+
+function addIdleTrumpet(forearm) {
+    const trumpet = addMascotPart(forearm, "idle-trumpet");
+    addMascotPart(trumpet, "trumpet-loop");
+    addMascotPart(trumpet, "trumpet-pipe");
+    addMascotPart(trumpet, "trumpet-bell");
+    addMascotPart(trumpet, "trumpet-rim");
+    const valves = addMascotPart(trumpet, "trumpet-valves");
+    for (let i = 0; i < 3; i++) addMascotPart(valves, "trumpet-valve");
+    addMascotPart(trumpet, "trumpet-grip").classList.add("zqs-mascot-prop-grip");
+    addMascotPart(trumpet, "trumpet-note").textContent = "♪";
+    addMascotPart(trumpet, "trumpet-note").textContent = "♫";
+}
+
+function addIdleBanana(forearm) {
+    const banana = addMascotPart(forearm, "idle-banana");
+    addMascotPart(banana, "banana-skin");
+    addMascotPart(banana, "banana-fruit");
+    for (const side of ["left", "right"]) {
+        addMascotPart(banana, "banana-peel-" + side).classList.add("zqs-mascot-banana-peel");
+    }
+    addMascotPart(banana, "banana-grip").classList.add("zqs-mascot-prop-grip");
+}
+
+function addLeftMascotArm(parent) {
+    const shoulder = addMascotPart(parent, "idle-left-shoulder");
+    addMascotImage(shoulder, "idle-left-upper-arm");
+    addMascotImage(addMascotPart(shoulder, "idle-left-forearm"), "idle-left-paw");
+    return shoulder;
+}
+
+function addSearchCelebration(parent, onLand) {
+    const mascot = addMascotCharacter(parent);
+    mascot.classList.add("zqs-mascot-jump");
+    mascot.hidden = true;
+    addMascotImage(mascot, "jump-body");
+    addMascotImage(mascot, "eyes");
+    addMascotPart(mascot, "jump-smile");
+    for (const side of ["left", "right"]) addMascotImage(mascot, side + "-leg").classList.add("zqs-mascot-leg");
+    const shoulder = addMascotPart(mascot, "idle-shoulder");
+    addMascotImage(shoulder, "idle-upper-arm");
+    addMascotArm(shoulder);
+    const mirror = addMascotPart(mascot, "jump-mirror");
+    const leftShoulder = addMascotPart(mirror, "idle-shoulder");
+    addMascotImage(leftShoulder, "idle-upper-arm");
+    addMascotArm(leftShoulder);
+    const finish = event => {
+        if (event.target !== mascot || event.animationName !== "zqs-mascot-celebrate" || mascot.hidden) return;
+        mascot.hidden = true;
+        onLand();
+    };
+    mascot.addEventListener("animationend", finish);
+    mascot.addEventListener("animationcancel", finish);
+    return {
+        get active() { return !mascot.hidden; },
+        start() {
+            if (mascot.ownerDocument.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return false;
+            mascot.hidden = false;
+            return true;
+        },
+        stop() { mascot.hidden = true; },
+    };
+}
+
+function addIdleMascot(parent) {
+    let mascot = addMascotCharacter(parent);
+    mascot.classList.add("zqs-mascot-idle");
+    addMascotImage(mascot, "idle-body");
+    let head = addMascotPart(mascot, "idle-head");
+    addMascotImage(head, "idle-face");
+    addMascotImage(head, "eyes");
+    addMascotPart(head, "idle-mouth");
+    let shoulder = addMascotPart(mascot, "idle-shoulder");
+    addMascotImage(shoulder, "idle-upper-arm");
+    const forearm = addMascotArm(shoulder);
+    addIdleTrumpet(forearm);
+    addIdleBanana(forearm);
+    const phoneHold = addMascotPart(mascot, "phone-hold");
+    addMascotPart(phoneHold, "phone-palm");
+    const phone = addMascotPart(phoneHold, "phone");
+    addMascotPart(phone, "phone-cameras");
+    const fingers = addMascotPart(phoneHold, "phone-fingers");
+    for (let i = 0; i < 3; i++) addMascotPart(fingers, "phone-finger");
+    const leftShoulder = addLeftMascotArm(mascot);
+    addMascotPart(mascot, "scratch-lines");
+
+    const durationRanges = {
+        wave:[4.5, 6.2], phone:[14.5, 19], scratch:[4.8, 6.5], trumpet:[8.6, 11.4], banana:[10.2, 13.4],
+    };
+    const gestures = Object.keys(durationRanges);
+    const chooseGesture = () => gestures[Math.floor(Math.random() * gestures.length)];
+    let pose;
+    const setPose = nextPose => {
+        pose = nextPose;
+        const [shortest, longest] = pose === "rest" ? [2.4, 6] : durationRanges[pose];
+        const seconds = shortest + Math.random() * (longest - shortest);
+        mascot.style.setProperty("--zqs-idle-cycle", seconds.toFixed(2) + "s");
+        if (pose === "phone") mascot.setAttribute("data-zqs-phone-glance", String(Math.random() < .55));
+        mascot.setAttribute("data-zqs-idle", pose);
+    };
+    setPose(chooseGesture());
+    const advancePose = event => {
+        const movingShoulder = pose === "scratch" ? leftShoulder : shoulder;
+        if (event.target !== movingShoulder || event.animationName !== `zqs-idle-${pose}-shoulder` || mascot.hidden) {
+            return;
+        }
+        setPose(pose === "rest" ? chooseGesture() : "rest");
+    };
+    shoulder.addEventListener("animationend", advancePose);
+    leftShoulder.addEventListener("animationend", advancePose);
+    return mascot;
+}
+
 function addReadingMascot(parent, id) {
     let character = addMascotCharacter(parent, id);
     character.classList.add("zqs-mascot-reading");
-    const addPart = (container, part) => {
-        let layer = element(container.ownerDocument, "span");
-        layer.classList.add("zqs-mascot-" + part);
-        container.append(layer);
-        return layer;
-    };
     addMascotImage(character, "reading-body");
-    let head = addPart(character, "reading-head");
+    let head = addMascotPart(character, "reading-head");
     addMascotImage(head, "reading-face");
     addMascotImage(head, "eyes");
-    let hold = addPart(character, "book-hold");
-    let book = addPart(hold, "book");
+    let hold = addMascotPart(character, "book-hold");
+    let book = addMascotPart(hold, "book");
     for (let side of ["left", "right", "turn"]) {
-        addPart(book, "book-" + side).classList.add("zqs-mascot-book-page");
+        addMascotPart(book, "book-" + side).classList.add("zqs-mascot-book-page");
     }
-    addPart(book, "book-cover");
+    addMascotPart(book, "book-cover");
     addMascotImage(hold, "support-hand");
     addMascotArm(character);
-    addPart(character, "torn-page");
-    addPart(character, "paper-scraps");
-    addPart(character, "paper-ball");
+    addMascotPart(character, "torn-page");
+    addMascotPart(character, "paper-scraps");
+    addMascotPart(character, "paper-ball");
     return character;
 }
 
@@ -1377,53 +1807,121 @@ function ensureWindowStyles(doc) {
             --zqs-mascot-badge-text:"API";
             --zqs-mascot-badge-bg:#bce5f8;--zqs-mascot-badge-ink:#16334a;
         }
-        @keyframes zqs-backdrop-enter { from { opacity:0; } to { opacity:1; } }
+        @keyframes zqs-backdrop-enter { from { opacity:.55; } to { opacity:1; } }
         @keyframes zqs-backdrop-exit { from { opacity:1; } to { opacity:0; } }
         @keyframes zqs-button-press {
-            0%,100% { transform:scale(1); }
-            45% { transform:scale(.82); }
-            72% { transform:scale(1.12); }
+            0%,100% { background-size:24px 24px; }
+            45% { background-size:20px 20px; }
+            72% { background-size:27px 27px; }
         }
         .zqs-button-press { animation:zqs-button-press .36s ease-out; }
-        #zqs-floating-assistant[hidden], .zqs-mini-chat[hidden],
+        #zqs-floating-assistant[hidden],
+        :root:has(> #zqs-overlay) > #zqs-floating-assistant { display:none !important; }
+        .zqs-mini-chat[hidden], .zqs-mini-stop[hidden],
         .zqs-mini-reply[hidden], .zqs-mini-status:empty, .zqs-mini-reply-timing:empty { display:none; }
-        :root:has(> #zqs-overlay) > #zqs-floating-assistant { visibility:hidden; }
         #zqs-floating-assistant {
             --zqs-mascot-size:clamp(104px,22vh,156px);
-            --zqs-assistant-right:clamp(42px,4vw,56px);
-            position:fixed;right:var(--zqs-assistant-right);bottom:clamp(10px,2vw,24px);
+            --zqs-assistant-gap:8px;
+            --zqs-assistant-height:calc(var(--zqs-mascot-size) + 15px);
+            --zqs-feedback-space:56px;
+            --zqs-assistant-right:clamp(var(--zqs-assistant-gap),var(--zqs-custom-right,clamp(42px,4vw,56px)),
+                calc(100vw - var(--zqs-mascot-size) - var(--zqs-assistant-gap)));
+            --zqs-assistant-bottom:clamp(var(--zqs-feedback-space),var(--zqs-custom-bottom,var(--zqs-feedback-space)),
+                calc(100vh - var(--zqs-assistant-height) - var(--zqs-assistant-gap)));
+            --zqs-popup-space:calc(100vh - var(--zqs-assistant-bottom) - var(--zqs-assistant-height));
+            --zqs-assistant-surface:Canvas;
+            --zqs-assistant-text:CanvasText;
+            position:fixed;right:var(--zqs-assistant-right);bottom:var(--zqs-assistant-bottom);
             z-index:2147483645;width:var(--zqs-mascot-size);pointer-events:none;color-scheme:light dark;
+        }
+        #zqs-floating-assistant[data-zqs-popups-below="true"] {
+            --zqs-popup-space:calc(var(--zqs-assistant-bottom) - var(--zqs-feedback-space));
         }
         /* Zotero fixes ordinary HTML buttons at toolbar height. Reserve the full illustration instead. */
         #zqs-floating-assistant > .zqs-assistant-launch {
             appearance:none;position:relative;display:block;box-sizing:border-box;
-            width:100%;height:calc(var(--zqs-mascot-size) + 15px);overflow:hidden;
+            width:100%;height:var(--zqs-assistant-height);overflow:hidden;
             margin:0;padding:0;border:0;border-radius:12px;pointer-events:auto;
-            background:transparent;cursor:pointer;transition:transform .16s ease-out;
+            background:transparent;outline:none;box-shadow:none;cursor:pointer;transition:transform .16s ease-out;
         }
         .zqs-assistant-launch > * { pointer-events:none; }
         #zqs-floating-assistant .zqs-mascot-character { position:absolute;top:0;left:0; }
         .zqs-assistant-launch:hover { transform:translateY(-2px); }
+        #zqs-floating-assistant[data-zqs-dragging="true"] > .zqs-assistant-launch {
+            cursor:grabbing;transform:none;transition:none;
+        }
+        #zqs-floating-assistant > .zqs-assistant-launch:has(.zqs-mascot-jump:not([hidden])) { overflow:visible; }
         #zqs-floating-assistant > .zqs-assistant-launch:focus-visible {
-            outline:2px solid #26d9ff;outline-offset:2px;box-shadow:none;
+            outline:1px solid GrayText;outline-offset:-1px;
         }
         #zqs-floating-assistant > .zqs-assistant-launch.zqs-assistant-restored-focus {
             outline:none;box-shadow:none;
         }
+        .zqs-mini-chat, .zqs-mini-stop, .zqs-mini-reply {
+            --zqs-popup-distance:5px;
+            --zqs-popup-right:0px;
+            --zqs-popup-width:min(var(--zqs-popup-max-width),calc(100vw - 2 * var(--zqs-assistant-gap)));
+            --zqs-popup-aligned-right:min(var(--zqs-popup-right),
+                calc(100vw - var(--zqs-assistant-right) - var(--zqs-popup-width) - var(--zqs-assistant-gap)));
+            position:absolute;right:var(--zqs-popup-aligned-right);bottom:calc(100% + var(--zqs-popup-distance));
+            width:var(--zqs-popup-width);pointer-events:auto;
+        }
+        #zqs-floating-assistant[data-zqs-popups-below="true"] > :is(.zqs-mini-chat, .zqs-mini-stop, .zqs-mini-reply) {
+            top:calc(100% + var(--zqs-feedback-space) + var(--zqs-popup-distance));bottom:auto;
+        }
         .zqs-mini-chat {
-            position:absolute;right:0;bottom:calc(100% + 5px);pointer-events:auto;
-            width:min(190px,calc(100vw - var(--zqs-assistant-right) - 10px));margin:0;
+            --zqs-popup-max-width:190px;
+            margin:0;
         }
+        .zqs-mini-stop {
+            --zqs-popup-max-width:236px;
+            box-sizing:border-box;max-height:calc(var(--zqs-popup-space) - 12px);overflow-y:auto;
+            padding:10px;border:1px solid var(--fill-quaternary,#8887);border-radius:8px;
+            background:var(--zqs-assistant-surface);color:var(--zqs-assistant-text);
+            box-shadow:0 3px 12px #0002;font:12px/1.45 system-ui;
+        }
+        .zqs-mini-stop p { margin:0 0 8px; }
+        .zqs-mini-stop-actions { display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px; }
+        .zqs-mini-stop-actions button { min-height:28px;padding:4px 8px; }
+        .zqs-mini-stop-confirm { color:ButtonText;background:ButtonFace;font-weight:600; }
+        .zqs-mascot-sleep-mark { display:none; }
+        .zqs-assistant-launch[data-zqs-sleeping="true"] .zqs-mascot-idle {
+            transform-origin:50% 84%;animation:zqs-mascot-breathe 3s ease-in-out infinite;
+        }
+        .zqs-assistant-launch[data-zqs-sleeping="true"] .zqs-mascot-idle * { animation:none !important; }
+        .zqs-assistant-launch[data-zqs-sleeping="true"] .zqs-mascot-idle-head { transform:rotate(5deg); }
+        .zqs-assistant-launch[data-zqs-sleeping="true"] .zqs-mascot-eyes { transform:scaleY(.13); }
+        .zqs-assistant-launch[data-zqs-sleeping="true"] .zqs-mascot-sleep-mark {
+            display:block;position:absolute;top:7%;right:5%;z-index:5;
+            color:var(--zqs-assistant-text);font:bold 17px system-ui;
+            animation:zqs-mascot-dream 3.8s ease-in-out infinite;
+        }
+        @keyframes zqs-mascot-breathe { 50% { transform:scaleY(.977); } }
+        @keyframes zqs-mascot-dream { 50% { opacity:.55;transform:translateY(-5px); } }
+        @media (prefers-reduced-motion:reduce) {
+            .zqs-assistant-launch[data-zqs-sleeping="true"] .zqs-mascot-idle,
+            .zqs-assistant-launch[data-zqs-sleeping="true"] .zqs-mascot-sleep-mark { animation:none; }
+        }
+        .zqs-mini-feedback:not(:has(> .zqs-mini-status:not(:empty))) { display:none; }
+        .zqs-mini-feedback {
+            position:absolute;top:calc(100% + 2px);left:0;right:0;
+            box-sizing:border-box;width:fit-content;max-width:100%;margin:0 auto;padding:4px 8px;
+            max-height:calc(var(--zqs-feedback-space) - var(--zqs-assistant-gap));
+            overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;pointer-events:auto;
+            border-radius:7px;background:var(--zqs-assistant-surface);color:var(--zqs-assistant-text);
+            box-shadow:0 1px 3px #0002;
+        }
+        .zqs-mini-feedback:focus-visible { outline:1px solid GrayText;outline-offset:1px; }
         .zqs-mini-status {
-            margin:3px 0 0;padding:2px 4px;
-            background:transparent;color:var(--fill-primary,CanvasText);
-            font:11px/1.35 system-ui;text-align:center;overflow-wrap:anywhere;
+            margin:0;
+            font:11px/1.45 system-ui;text-align:center;overflow-wrap:anywhere;
         }
-        .zqs-mini-reply-timing { margin:6px 0 0;font-size:11px;color:var(--fill-secondary,GrayText); }
+        .zqs-mini-status + .zqs-mini-status:not(:empty) { margin-top:2px; }
+        .zqs-mini-reply-timing { margin:6px 0 0;font-size:11px;color:inherit; }
         .zqs-mini-chat input {
             appearance:none;display:block;box-sizing:border-box;width:100%;min-width:0;min-height:28px;padding:3px 7px;
             border:1px solid var(--fill-quaternary,#8887);border-radius:5px;
-            background:var(--material-background,Canvas);color:var(--fill-primary,CanvasText);
+            background:var(--zqs-assistant-surface);color:var(--zqs-assistant-text);
             box-shadow:0 2px 6px #0001;font:12px system-ui;
         }
         .zqs-mini-chat input:focus-visible {
@@ -1434,26 +1932,36 @@ function ensureWindowStyles(doc) {
             to { opacity:1;transform:none; }
         }
         .zqs-mini-reply {
-            --zqs-reply-offset:calc(var(--zqs-mascot-size) * .24);
-            --zqs-reply-tail:calc(var(--zqs-mascot-size) * .29);
+            --zqs-popup-max-width:340px;
+            --zqs-popup-distance:11px;
+            --zqs-popup-right:calc(var(--zqs-mascot-size) * .24);
+            --zqs-reply-tail:clamp(12px,calc(var(--zqs-mascot-size) * .53 - var(--zqs-popup-aligned-right)),calc(var(--zqs-popup-width) - 12px));
             --zqs-reply-border:var(--fill-quaternary,#8887);
-            position:absolute;right:var(--zqs-reply-offset);bottom:calc(100% + 11px);
-            width:min(340px,calc(100vw - var(--zqs-assistant-right) - var(--zqs-reply-offset) - 10px));
-            box-sizing:border-box;padding:10px 34px 10px 12px;pointer-events:auto;
+            box-sizing:border-box;padding:10px 34px 10px 12px;
             border:1px solid var(--zqs-reply-border);border-radius:11px;
-            background:var(--material-background,Canvas);color:var(--fill-primary,CanvasText);
+            background:var(--zqs-assistant-surface);color:var(--zqs-assistant-text);
             box-shadow:0 3px 14px #0002;font:12px/1.5 system-ui;
             transform-origin:calc(100% - var(--zqs-reply-tail)) 100%;
             animation:zqs-mini-reply-in .28s cubic-bezier(.16,1,.3,1) both;
         }
-        .zqs-mini-chat:not([hidden]) ~ .zqs-mini-reply { bottom:calc(100% + 44px); }
+        .zqs-mini-chat:not([hidden]) ~ .zqs-mini-reply { --zqs-popup-distance:44px; }
+        .zqs-assistant-launch:has(.zqs-mascot-jump:not([hidden])) ~ .zqs-mini-reply {
+            --zqs-popup-distance:calc(11px + var(--zqs-mascot-size) * .17);
+        }
+        #zqs-floating-assistant[data-zqs-popups-below="true"] > .zqs-mini-reply {
+            transform-origin:calc(100% - var(--zqs-reply-tail)) 0;
+        }
+        #zqs-floating-assistant[data-zqs-popups-below="true"] > .zqs-mini-reply::after {
+            top:-6px;bottom:auto;border-width:1px 0 0 1px;
+        }
         .zqs-mini-reply::after {
             content:"";position:absolute;bottom:-6px;right:calc(var(--zqs-reply-tail) - 5px);
             width:10px;height:10px;background:inherit;pointer-events:none;
             border:solid var(--zqs-reply-border);border-width:0 1px 1px 0;transform:rotate(45deg);
         }
         .zqs-mini-reply-text {
-            max-height:min(184px,25vh);overflow-y:auto;overscroll-behavior:contain;
+            max-height:min(184px,25vh,max(32px,calc(var(--zqs-popup-space) - var(--zqs-popup-distance) - 48px)));
+            overflow-y:auto;overscroll-behavior:contain;
             margin:0;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;
         }
         .zqs-evidence-bar {
@@ -1478,7 +1986,10 @@ function ensureWindowStyles(doc) {
         item-pane-sidenav .btn[data-pane="quote-search-section"],
         item-pane-sidenav .btn[data-pane$="-quote-search-section"],
         item-pane-sidenav .zqs-native-sidenav-hidden { display:none!important; }
-        #zqs-overlay.zqs-entering { animation:zqs-backdrop-enter .28s ease-out; }
+        #zqs-overlay.zqs-entering { animation:zqs-backdrop-enter .18s ease-out; }
+        @media (prefers-reduced-motion:reduce) {
+            #zqs-overlay.zqs-entering { animation:none; }
+        }
         #zqs-overlay.zqs-leaving { animation:zqs-backdrop-exit .16s ease-out forwards; }
         #zqs-overlay {
             color-scheme:dark;
@@ -1509,7 +2020,8 @@ function ensureWindowStyles(doc) {
         #zqs-overlay button[aria-pressed="true"], #zqs-overlay button[aria-current="page"] {
             border-color:var(--zqs-cyan)!important;color:#a0efff!important;box-shadow:inset 0 -2px 0 #26d9ff;
         }
-        #zqs-panel { scrollbar-width:thin;scrollbar-color:#63779d #17243a;border:1px solid #647699; }
+        #zqs-panel { border:1px solid #647699; }
+        #zqs-main { scrollbar-width:thin;scrollbar-color:#63779d #17243a; }
         #zqs-header { box-shadow:inset 0 -1px 0 #647699; }
         #zqs-tabs { background:#17243a;border-bottom-color:var(--zqs-line)!important; }
         #zqs-chat-card { border-color:var(--zqs-cyan)!important; }
@@ -1685,6 +2197,119 @@ function ensureWindowStyles(doc) {
         .zqs-mascot-waving .zqs-mascot-arm {
             animation:zqs-mascot-finished-wave 4.2s ease-in-out infinite;
         }
+        .zqs-mascot-jump {
+            --zqs-mascot-jump-time:1.55s;
+            transform-origin:50% 95%;
+            animation:zqs-mascot-celebrate var(--zqs-mascot-jump-time) both;
+        }
+        .zqs-mascot-jump-body {
+            z-index:1;clip-path:polygon(0 0,76.5% 0,76.5% 47.8%,74.8% 50.2%,71.2% 54%,68.5% 57.4%,
+                62.2% 60.5%,59% 61.5%,62.5% 65%,65% 73%,63% 82%,55% 83.8%,40% 83.8%,33% 82%,
+                32.7% 73%,33.6% 69%,34.2% 66%,35.8% 61%,0 61%);
+        }
+        .zqs-mascot-jump .zqs-mascot-idle-shoulder {
+            animation:zqs-jump-right-shoulder var(--zqs-mascot-jump-time) ease-out both;
+        }
+        .zqs-mascot-jump .zqs-mascot-arm {
+            animation:zqs-jump-right-arm var(--zqs-mascot-jump-time) ease-out both;
+        }
+        .zqs-mascot-jump-mirror {
+            position:absolute;z-index:5;inset:0;transform:translate(-4%,1%) scaleX(-1);
+        }
+        .zqs-mascot-jump .zqs-mascot-jump-mirror .zqs-mascot-idle-shoulder {
+            animation-name:zqs-jump-left-shoulder;
+        }
+        .zqs-mascot-jump .zqs-mascot-jump-mirror .zqs-mascot-arm {
+            animation-name:zqs-jump-left-arm;
+        }
+        .zqs-mascot-jump .zqs-mascot-leg {
+            animation:zqs-jump-legs var(--zqs-mascot-jump-time) ease-out both;
+        }
+        .zqs-mascot-jump .zqs-mascot-right-leg { --zqs-jump-contact-extension:.89; }
+        .zqs-mascot-jump-smile {
+            position:absolute;z-index:3;left:42.7%;top:44.5%;width:9%;height:6%;
+            background:#1b130f;border-radius:48%;opacity:0;
+            animation:zqs-jump-smile var(--zqs-mascot-jump-time) ease-out both;
+        }
+        .zqs-mascot-jump-smile::after {
+            content:"";position:absolute;inset:20% 14% 6%;border-radius:24% 24% 58% 58%;
+            background:linear-gradient(180deg,#c7f93c 0 29%,#74a719 31%);border:1px solid #a6e52b;
+        }
+        /* Settle into the in-menu waving pose before swapping the two sprites. */
+        .zqs-mascot-stage > .zqs-mascot-jump {
+            --zqs-jump-settle-arm:32deg;--zqs-jump-final-arm:0deg;--zqs-jump-final-shoulder:0deg;
+        }
+        .zqs-mascot-stage:has(> .zqs-mascot-jump:not([hidden]))::after {
+            animation:zqs-jump-shadow 1.55s ease-out both;
+        }
+        /* Load the knees, push off, and start compressing on the first footfall. */
+        @keyframes zqs-mascot-celebrate {
+            0%, 6%, 91%, 100% { transform:none; }
+            20% { transform:scale(1.045,.942); }
+            25% { transform:translateY(-2%) scale(.99,1.018);
+                animation-timing-function:cubic-bezier(.13,.56,.45,1); }
+            44% { transform:translateY(-18%) rotate(-2.5deg);
+                animation-timing-function:cubic-bezier(.55,0,.87,.44); }
+            65% { transform:translateY(-.6%) scale(1.014,.974);
+                animation-timing-function:ease-out; }
+            72% { transform:scale(1.05,.936); }
+        }
+        @keyframes zqs-jump-left-shoulder {
+            0%, 100% { transform:rotate(33deg); }
+            20% { transform:rotate(39deg); }
+            29% { transform:rotate(8deg); }
+            43% { transform:rotate(-11deg); }
+            61% { transform:rotate(4deg); }
+            75% { transform:rotate(28deg); }
+        }
+        @keyframes zqs-jump-left-arm {
+            0%, 100% { transform:rotate(162deg); }
+            20% { transform:rotate(157deg); }
+            30% { transform:rotate(55deg); }
+            43% { transform:rotate(12deg); }
+            58% { transform:rotate(29deg); }
+            69% { transform:rotate(105deg); }
+            82% { transform:rotate(150deg); }
+        }
+        @keyframes zqs-jump-right-shoulder {
+            0% { transform:rotate(19deg); }
+            20% { transform:rotate(26deg); }
+            29% { transform:rotate(5deg); }
+            43% { transform:rotate(-16deg); }
+            63% { transform:rotate(2deg); }
+            78% { transform:rotate(var(--zqs-jump-final-shoulder,18deg)); }
+            100% { transform:rotate(var(--zqs-jump-final-shoulder,19deg)); }
+        }
+        @keyframes zqs-jump-right-arm {
+            0% { transform:rotate(188deg); }
+            20% { transform:rotate(168deg); }
+            29% { transform:rotate(50deg); }
+            43% { transform:rotate(12deg); }
+            57% { transform:rotate(29deg); }
+            67% { transform:rotate(81deg); }
+            78% { transform:rotate(var(--zqs-jump-settle-arm,137deg)); }
+            100% { transform:rotate(var(--zqs-jump-final-arm,188deg)); }
+        }
+        @keyframes zqs-jump-legs {
+            0%, 100% { transform:none;transform-origin:var(--zqs-mascot-sole); }
+            20% { transform:skewX(calc(6deg * var(--zqs-mascot-leg-direction))) scaleY(.95);
+                transform-origin:var(--zqs-mascot-sole); }
+            44% { transform:rotate(calc(12deg * var(--zqs-mascot-leg-direction))) scaleY(.9);
+                transform-origin:var(--zqs-mascot-hip); }
+            65% { transform:scaleY(var(--zqs-jump-contact-extension,1.02));
+                transform-origin:var(--zqs-mascot-hip); }
+            72% { transform:skewX(calc(9deg * var(--zqs-mascot-leg-direction))) scaleY(.94);
+                transform-origin:var(--zqs-mascot-sole); }
+        }
+        @keyframes zqs-jump-shadow {
+            0%, 20%, 72%, 100% { opacity:.7;transform:scale(1); }
+            44% { opacity:.31;transform:scale(.72); }
+            65% { opacity:.58;transform:scale(.94); }
+        }
+        @keyframes zqs-jump-smile {
+            0%, 18%, 88%, 100% { opacity:0; }
+            28%, 72% { opacity:1; }
+        }
         .zqs-mascot-character {
             --zqs-mascot-left-eye:36.4% 41.5%;
             --zqs-mascot-right-eye:56.8% 41.5%;
@@ -1715,7 +2340,8 @@ function ensureWindowStyles(doc) {
                 76.1% 61.1%,74% 59.4%,76% 56%);
         }
         /* Cover the fixed eyes so the eye layer can look around and blink. */
-        .zqs-mascot-character:not(.zqs-mascot-reading)::after, .zqs-mascot-reading-head::after {
+        .zqs-mascot-character:not(.zqs-mascot-reading,.zqs-mascot-idle)::after,
+        .zqs-mascot-reading-head::after, .zqs-mascot-idle-head::after {
             content:"";position:absolute;inset:0;z-index:1;
             background:radial-gradient(ellipse 6.5% 7.9% at var(--zqs-mascot-left-eye),#1a120f 83%,transparent),
                 radial-gradient(ellipse 6.5% 7.9% at var(--zqs-mascot-right-eye),#1a120f 83%,transparent);
@@ -1728,6 +2354,536 @@ function ensureWindowStyles(doc) {
             transition:translate .16s ease-out;animation:zqs-mascot-blink 3.2s ease-in-out infinite;
         }
         #zqs-completion-mascot .zqs-mascot-eyes { animation-delay:-1.35s; }
+        /* Idle gestures share a resting pose. Separate arm joints let the left
+           paw stay against the temple during the scratch. */
+        .zqs-mascot-idle-body {
+            z-index:1;clip-path:polygon(0 61%,59% 61%,62.5% 65%,65% 73%,65% 89%,100% 89%,100% 100%,0 100%);
+        }
+        .zqs-mascot-idle-head { position:absolute;inset:0;z-index:3;transform-origin:47% 60%; }
+        .zqs-mascot-idle-face {
+            z-index:1;clip-path:polygon(0 0,76.5% 0,76.5% 47.8%,74.8% 50.2%,71.2% 54%,68.5% 57.4%,
+                62.2% 60.5%,57.8% 61.5%,0 61.5%);
+        }
+        .zqs-mascot-idle-shoulder {
+            position:absolute;inset:0;z-index:5;transform-origin:60.5% 63.4%;transform:rotate(19deg);
+        }
+        .zqs-mascot-idle-upper-arm {
+            clip-path:polygon(56% 61.2%,62.5% 61%,72.7% 60%,76% 57.8%,80.5% 59.4%,81% 62.5%,
+                75% 65%,63% 69%,58% 69%,56% 65%);
+        }
+        .zqs-mascot-idle .zqs-mascot-arm { transform:rotate(-172deg); }
+        .zqs-mascot-phone-hold {
+            position:absolute;width:12.5%;height:22%;visibility:hidden;
+            translate:-75% -82%;transform-origin:75% 82%;
+        }
+        .zqs-mascot-phone {
+            position:absolute;inset:0;box-sizing:border-box;z-index:1;border:1px solid #272e3c;
+            border-radius:18% / 10%;background:linear-gradient(145deg,#8b9ab2,#687994 52%,#566680);
+            box-shadow:inset 1px 1px 0 #b8c5d6,2px 1px 0 #313948,3px 3px 3px #24170d55;
+        }
+        .zqs-mascot-phone::before {
+            content:"";position:absolute;left:49%;top:13%;width:11%;aspect-ratio:1;
+            border-radius:50%;background:#f8e5c4;
+        }
+        .zqs-mascot-phone::after {
+            content:"";position:absolute;right:-2px;top:24%;width:2px;height:18%;
+            border-radius:99px;background:#a4b2c7;
+        }
+        .zqs-mascot-phone-cameras {
+            position:absolute;left:10%;top:6%;width:35%;height:35%;
+            border-radius:45% / 27%;background:#3d4c66;box-shadow:0 1px 1px #232b3c;
+        }
+        .zqs-mascot-phone-cameras::before, .zqs-mascot-phone-cameras::after {
+            content:"";position:absolute;left:12%;top:7%;width:76%;aspect-ratio:1;border-radius:50%;
+            background:radial-gradient(circle at 34% 30%,#bbd4ed 4%,#557398 22%,#182336 43%,#8d9fbd 59%,#222c3f 67%);
+        }
+        .zqs-mascot-phone-cameras::after { top:auto;bottom:7%; }
+        .zqs-mascot-phone-palm {
+            position:absolute;left:64%;top:66%;width:64%;height:39%;
+            border:1px solid #603b27;border-radius:48% 48% 43% 41%;transform:rotate(13deg);
+            background:radial-gradient(ellipse at 63% 28%,#ca8b61,#975732 64%,#653b28);
+        }
+        .zqs-mascot-phone-fingers { position:absolute;inset:0;z-index:2; }
+        .zqs-mascot-phone-finger {
+            position:absolute;right:-12%;top:62%;width:56%;height:14%;box-sizing:border-box;
+            border:1px solid #623a28;border-radius:46% 40% 43% 46%;transform:rotate(13deg);
+            background:linear-gradient(160deg,#d59a70,#9a5c3a 75%);
+        }
+        .zqs-mascot-phone-finger:nth-child(2) { top:73%;width:60%; }
+        .zqs-mascot-phone-finger:nth-child(3) { top:84%;width:51%;transform:rotate(17deg); }
+        .zqs-mascot-idle-mouth {
+            position:absolute;left:42.6%;top:44.4%;width:9%;height:5.7%;z-index:3;opacity:0;
+            border-radius:50%;background:#1b130f;
+        }
+        .zqs-mascot-idle-mouth::after {
+            content:"";position:absolute;inset:23% 29% 14%;border-radius:48% 48% 54% 54%;
+            border:1px solid #a9ed33;
+        }
+        .zqs-mascot-idle-trumpet, .zqs-mascot-idle-banana {
+            display:none;position:absolute;z-index:4;visibility:hidden;
+        }
+        .zqs-mascot-idle-trumpet {
+            left:62.64%;top:40.54%;width:43%;height:16%;transform-origin:52% 76%;
+            --zqs-brass:linear-gradient(180deg,#9a5c14,#ffdc71 23%,#fff0aa 38%,#e0a133 62%,#8d5011);
+        }
+        .zqs-mascot-trumpet-loop {
+            position:absolute;left:15%;top:39%;width:61%;height:48%;box-sizing:border-box;
+            border:clamp(1.6px,calc(var(--zqs-mascot-size) * .023),5px) solid #d59b3d;
+            border-top:0;border-radius:0 12% 27% 26%;box-shadow:0 1px #8f4e16,inset 0 -1px #fbe084;
+        }
+        .zqs-mascot-trumpet-pipe {
+            position:absolute;left:3%;top:36%;width:77%;height:19%;border-radius:5px;background:var(--zqs-brass);
+        }
+        .zqs-mascot-trumpet-pipe::before {
+            content:"";position:absolute;left:-4%;top:-82%;width:9%;height:252%;border-radius:23% 75% 75% 23%;
+            background:var(--zqs-brass);box-shadow:-1px 0 #805016;
+        }
+        .zqs-mascot-trumpet-bell {
+            position:absolute;left:69%;top:5%;width:28%;height:80%;
+            clip-path:polygon(0 41%,25% 35%,47% 25%,68% 12%,96% 0,100% 1%,100% 99%,96% 100%,
+                68% 89%,47% 76%,25% 65%,0 61%);
+            background:linear-gradient(180deg,#976017,#ffd36a 20%,#fff3b4 35%,#e5a331 58%,#a66016 81%,#cb8626);
+        }
+        .zqs-mascot-trumpet-rim {
+            position:absolute;left:93%;top:3%;width:7.8%;height:84%;box-sizing:border-box;
+            border:1px solid #ffdc7f;border-radius:50%;
+            background:radial-gradient(ellipse at 32% 46%,#683914,#9f5d17 51%,#e4a449 86%);
+            box-shadow:1px 0 #8e571e;
+        }
+        .zqs-mascot-trumpet-valves {
+            position:absolute;left:35%;top:11%;width:26%;height:69%;z-index:1;display:grid;
+            grid-template-columns:repeat(3,1fr);gap:10%;
+        }
+        .zqs-mascot-trumpet-valve {
+            position:relative;align-self:end;height:75%;border-radius:25%;
+            background:linear-gradient(90deg,#885014,#edb650 37%,#fff0ac 60%,#a36b1a);
+        }
+        .zqs-mascot-trumpet-valve::before {
+            content:"";position:absolute;left:23%;top:-36%;width:54%;height:65%;
+            background:#eac270;
+        }
+        .zqs-mascot-trumpet-valve::after {
+            content:"";position:absolute;left:-10%;top:-40%;width:120%;height:21%;border-radius:30%;
+            background:var(--zqs-brass);box-shadow:0 1px #805519;
+        }
+        .zqs-mascot-prop-grip {
+            position:absolute;z-index:3;box-sizing:border-box;border:1px solid #623a28;
+            border-radius:43% 46% 41% 44%;
+            background:radial-gradient(ellipse at 58% 25%,#d89b6e,#9c5c37 65%,#643929);
+        }
+        .zqs-mascot-prop-grip::before, .zqs-mascot-prop-grip::after {
+            content:"";position:absolute;right:13%;width:83%;height:38%;border:1px solid #825034;
+            border-radius:46%;background:linear-gradient(165deg,#d9a178,#a56845);
+        }
+        .zqs-mascot-prop-grip::before { top:-9%;transform:rotate(-12deg); }
+        .zqs-mascot-prop-grip::after { top:29%;transform:rotate(-7deg); }
+        .zqs-mascot-trumpet-grip { left:44%;top:65%;width:18%;height:46%; }
+        .zqs-mascot-trumpet-note {
+            position:absolute;left:89%;top:0;opacity:0;color:#7e59ba;
+            text-shadow:0 0 2px #fcebf7;font:800 calc(var(--zqs-mascot-size) * .08)/1 system-ui;
+        }
+        .zqs-mascot-trumpet-note:last-child { left:92%;color:#e2a537; }
+        .zqs-mascot-idle-banana {
+            left:61%;top:31.14%;width:32%;height:28%;transform-origin:75% 77%;
+            --zqs-banana-curve:polygon(10% 1%,17% 0,23% 2%,26% 6%,25% 13%,22% 20%,24% 31%,30% 42%,
+                41% 52%,53% 59%,65% 62%,78% 59%,90% 53%,96% 50%,100% 52%,99% 62%,94% 74%,
+                86% 83%,75% 91%,63% 97%,52% 100%,40% 98%,28% 93%,18% 84%,11% 73%,6% 60%,
+                3% 45%,3% 32%,5% 22%,9% 13%,7% 7%);
+        }
+        .zqs-mascot-banana-skin, .zqs-mascot-banana-fruit {
+            position:absolute;left:10%;top:4%;width:90%;height:84%;clip-path:var(--zqs-banana-curve);
+        }
+        .zqs-mascot-banana-skin {
+            background:#87501d;
+        }
+        .zqs-mascot-banana-skin::before {
+            content:"";position:absolute;inset:0;clip-path:inherit;transform:scale(.955);
+            background:radial-gradient(ellipse at 104% 52%,#6a371a 0 9%,transparent 10%),
+                linear-gradient(174deg,#6e3d21 0 7%,#899438 8% 18%,transparent 20%),
+                radial-gradient(ellipse at 44% 36%,#fff2a1 0 29%,#ffda48 48%,#fbbb27 62%,#d18a15 90%);
+        }
+        .zqs-mascot-banana-fruit {
+            left:26%;width:68%;top:2%;height:79%;visibility:hidden;
+            background:linear-gradient(138deg,#fff6cf,#ffe8aa 53%,#e3b467);
+        }
+        .zqs-mascot-banana-peel {
+            position:absolute;top:64%;left:66%;width:36%;height:43%;visibility:hidden;
+            transform-origin:30% 27%;clip-path:polygon(19% 12%,40% 0,61% 9%,77% 30%,86% 54%,89% 76%,
+                100% 98%,74% 94%,56% 84%,45% 68%,36% 49%,23% 40%,8% 32%);
+            background:linear-gradient(103deg,#986216,#f7cb38 29%,#ffe47a 48%,#f3b628 69%,#ba7513);
+        }
+        .zqs-mascot-banana-peel-left { left:62%;transform:rotate(69deg); }
+        .zqs-mascot-banana-peel-right { transform:rotate(-43deg); }
+        .zqs-mascot-banana-grip { left:66%;top:72%;width:28%;height:30%; }
+        .zqs-mascot-idle:is([data-zqs-idle="scratch"],[data-zqs-idle="trumpet"],[data-zqs-idle="banana"]) .zqs-mascot-idle-body {
+            clip-path:polygon(35.8% 61%,59% 61%,62.5% 65%,65% 73%,65% 89%,100% 89%,100% 100%,
+                0 100%,0 88.5%,32.7% 88.5%,32.7% 73%,33.6% 69%,34.2% 66%,35.8% 63.5%);
+        }
+        .zqs-mascot-idle-left-shoulder {
+            display:none;position:absolute;inset:0;z-index:5;transform-origin:35.5% 64.5%;
+        }
+        .zqs-mascot-idle-left-upper-arm {
+            clip-path:polygon(27% 61%,36% 61%,37% 64%,34.5% 69%,33% 73.5%,28.8% 76%,22% 74%,23% 68%);
+        }
+        .zqs-mascot-idle-left-forearm { position:absolute;inset:0;transform-origin:28.5% 73.5%; }
+        .zqs-mascot-idle-left-paw { clip-path:polygon(23% 71.8%,33% 72%,32.2% 88.2%,16% 88.2%,16% 77%); }
+        .zqs-mascot-scratch-lines {
+            position:absolute;z-index:6;left:15%;top:29%;width:9%;aspect-ratio:1;opacity:0;
+        }
+        .zqs-mascot-scratch-lines::before, .zqs-mascot-scratch-lines::after {
+            content:"";position:absolute;left:14%;top:15%;width:52%;height:46%;
+            border-inline-start:1px solid #b17a50;border-radius:50%;transform:rotate(-28deg);
+        }
+        .zqs-mascot-scratch-lines::after { left:0;top:56%;width:43%; }
+        .zqs-mascot-idle-shoulder, .zqs-mascot-idle .zqs-mascot-arm, .zqs-mascot-idle-head, .zqs-mascot-phone-hold,
+        .zqs-mascot-idle:is([data-zqs-idle="phone"],[data-zqs-idle="trumpet"],[data-zqs-idle="banana"]) .zqs-mascot-hand,
+        .zqs-mascot-idle-left-shoulder, .zqs-mascot-idle-left-forearm, .zqs-mascot-scratch-lines,
+        .zqs-mascot-idle-mouth, .zqs-mascot-idle-trumpet, .zqs-mascot-trumpet-note, .zqs-mascot-trumpet-valve,
+        .zqs-mascot-idle-banana, .zqs-mascot-banana-skin, .zqs-mascot-banana-fruit, .zqs-mascot-banana-peel {
+            animation-duration:var(--zqs-idle-cycle);animation-timing-function:ease-in-out;animation-fill-mode:both;
+        }
+        .zqs-mascot-idle[data-zqs-idle="wave"] .zqs-mascot-idle-shoulder { animation-name:zqs-idle-wave-shoulder; }
+        .zqs-mascot-idle[data-zqs-idle="wave"] .zqs-mascot-arm { animation-name:zqs-idle-wave-arm; }
+        .zqs-mascot-idle[data-zqs-idle="rest"] .zqs-mascot-idle-shoulder { animation-name:zqs-idle-rest-shoulder; }
+        .zqs-mascot-idle[data-zqs-idle="rest"] .zqs-mascot-idle-head { animation-name:zqs-idle-rest-head; }
+        .zqs-mascot-idle[data-zqs-idle="rest"] .zqs-mascot-eyes {
+            animation:zqs-idle-rest-eyes var(--zqs-idle-cycle) ease-in-out both;
+        }
+        .zqs-mascot-idle[data-zqs-idle="phone"][data-zqs-phone-glance="true"] {
+            --zqs-phone-glance-head:translate(-.6%,.1%) rotate(-1deg);
+            --zqs-phone-glance-eyes:translate(-2.3%,-1.1%) scaleY(1);
+        }
+        .zqs-mascot-idle[data-zqs-idle="phone"] .zqs-mascot-idle-shoulder {
+            animation-name:zqs-idle-phone-shoulder,zqs-idle-phone-depth;
+            animation-timing-function:ease-in-out,step-end;
+        }
+        .zqs-mascot-idle[data-zqs-idle="phone"] .zqs-mascot-arm { animation-name:zqs-idle-phone-arm; }
+        .zqs-mascot-idle[data-zqs-idle="phone"] .zqs-mascot-idle-head { animation-name:zqs-idle-phone-head; }
+        .zqs-mascot-idle[data-zqs-idle="phone"] .zqs-mascot-phone-hold {
+            animation-name:zqs-idle-use-phone,zqs-idle-phone-depth,zqs-idle-phone-grip;
+            animation-timing-function:ease-in-out,step-end,step-end;
+        }
+        .zqs-mascot-idle[data-zqs-idle="phone"] .zqs-mascot-hand { animation-name:zqs-idle-phone-wrist; }
+        .zqs-mascot-idle[data-zqs-idle="phone"] .zqs-mascot-eyes {
+            animation:zqs-idle-look-at-phone var(--zqs-idle-cycle) ease-in-out both;
+        }
+        .zqs-mascot-idle[data-zqs-idle="scratch"] .zqs-mascot-idle-left-shoulder {
+            display:block;animation-name:zqs-idle-scratch-shoulder;
+        }
+        .zqs-mascot-idle[data-zqs-idle="scratch"] .zqs-mascot-idle-left-forearm { animation-name:zqs-idle-scratch-arm; }
+        .zqs-mascot-idle[data-zqs-idle="scratch"] .zqs-mascot-idle-head { animation-name:zqs-idle-scratch-head; }
+        .zqs-mascot-idle[data-zqs-idle="scratch"] .zqs-mascot-scratch-lines { animation-name:zqs-idle-scratch-lines; }
+        .zqs-mascot-idle[data-zqs-idle="scratch"] .zqs-mascot-eyes {
+            animation:zqs-idle-bored-eyes var(--zqs-idle-cycle) ease-in-out both;
+        }
+        .zqs-mascot-idle:is([data-zqs-idle="trumpet"],[data-zqs-idle="banana"]) .zqs-mascot-idle-left-shoulder {
+            display:block;
+        }
+        .zqs-mascot-idle:is([data-zqs-idle="trumpet"],[data-zqs-idle="banana"]) .zqs-mascot-hand {
+            animation-name:zqs-idle-prop-wrist;
+        }
+        .zqs-mascot-idle[data-zqs-idle="trumpet"] .zqs-mascot-idle-shoulder {
+            animation-name:zqs-idle-trumpet-shoulder,zqs-idle-prop-depth;
+            animation-timing-function:ease-in-out,step-end;
+        }
+        .zqs-mascot-idle[data-zqs-idle="trumpet"] .zqs-mascot-arm { animation-name:zqs-idle-trumpet-arm; }
+        .zqs-mascot-idle[data-zqs-idle="trumpet"] .zqs-mascot-idle-left-shoulder { animation-name:zqs-idle-trumpet-support; }
+        .zqs-mascot-idle[data-zqs-idle="trumpet"] .zqs-mascot-idle-left-forearm { animation-name:zqs-idle-trumpet-support-arm; }
+        .zqs-mascot-idle[data-zqs-idle="trumpet"] .zqs-mascot-idle-head { animation-name:zqs-idle-trumpet-head; }
+        .zqs-mascot-idle[data-zqs-idle="trumpet"] .zqs-mascot-idle-mouth { animation-name:zqs-idle-trumpet-mouth; }
+        .zqs-mascot-idle[data-zqs-idle="trumpet"] .zqs-mascot-idle-trumpet {
+            display:block;animation-name:zqs-idle-trumpet-place,zqs-idle-prop-visible;
+            animation-timing-function:ease-in-out,step-end;
+        }
+        .zqs-mascot-idle[data-zqs-idle="trumpet"] .zqs-mascot-trumpet-valve { animation-name:zqs-idle-trumpet-valves; }
+        .zqs-mascot-idle[data-zqs-idle="trumpet"] .zqs-mascot-trumpet-note { animation-name:zqs-idle-trumpet-notes; }
+        .zqs-mascot-trumpet-valve:nth-child(2) { animation-delay:calc(var(--zqs-idle-cycle) * .023); }
+        .zqs-mascot-trumpet-valve:nth-child(3) { animation-delay:calc(var(--zqs-idle-cycle) * .05); }
+        .zqs-mascot-trumpet-note:last-child { animation-delay:calc(var(--zqs-idle-cycle) * .081); }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-idle-shoulder {
+            animation-name:zqs-idle-banana-shoulder,zqs-idle-prop-depth;
+            animation-timing-function:ease-in-out,step-end;
+        }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-arm { animation-name:zqs-idle-banana-arm; }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-idle-left-shoulder { animation-name:zqs-idle-banana-peel-shoulder; }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-idle-left-forearm { animation-name:zqs-idle-banana-peel-arm; }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-idle-head { animation-name:zqs-idle-banana-head; }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-idle-mouth { animation-name:zqs-idle-banana-chew; }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-eyes {
+            animation:zqs-idle-banana-eyes var(--zqs-idle-cycle) ease-in-out both;
+        }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-idle-banana {
+            display:block;animation-name:zqs-idle-banana-place,zqs-idle-prop-visible;
+            animation-timing-function:ease-in-out,step-end;
+        }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-banana-skin {
+            animation-name:zqs-idle-banana-unpeeled;animation-timing-function:step-end;
+        }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-banana-fruit {
+            animation-name:zqs-idle-banana-bites;animation-timing-function:step-end;
+        }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-banana-peel {
+            animation-timing-function:ease-in-out,step-end;
+        }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-banana-peel-left {
+            animation-name:zqs-idle-banana-peel-left,zqs-idle-banana-peel-visible;
+        }
+        .zqs-mascot-idle[data-zqs-idle="banana"] .zqs-mascot-banana-peel-right {
+            animation-name:zqs-idle-banana-peel-right,zqs-idle-banana-peel-visible;
+        }
+        @keyframes zqs-idle-wave-shoulder {
+            0%, 6%, 72%, 100% { transform:rotate(19deg); }
+            22%, 55% { transform:rotate(0); }
+        }
+        @keyframes zqs-idle-wave-arm {
+            0%, 6%, 72%, 100% { transform:rotate(-172deg); }
+            22%, 54% { transform:rotate(0); }
+            27%, 37%, 47% { transform:rotate(14deg); }
+            32%, 42% { transform:rotate(-8deg); }
+        }
+        @keyframes zqs-idle-rest-shoulder {
+            0%, 100% { transform:rotate(19deg); }
+            42%, 65% { transform:translateY(.45%) rotate(20.5deg); }
+        }
+        @keyframes zqs-idle-rest-head {
+            0%, 100% { transform:none; }
+            28%, 64% { transform:translateY(.6%) rotate(-2deg); }
+        }
+        @keyframes zqs-idle-rest-eyes {
+            0%, 100% { transform:none; }
+            30%, 43%, 49%, 73% { transform:translate(-1.4%,.4%) scaleY(.86); }
+            46% { transform:translate(-1.4%,.4%) scaleY(.08); }
+        }
+        /* Reserve the middle of the phone cycle for reading. The reach and
+           return stay short even when a longer reading duration is selected. */
+        @keyframes zqs-idle-phone-shoulder {
+            0%, 3%, 97%, 100% { transform:rotate(19deg); }
+            9%, 11%, 89%, 91% { transform:rotate(84deg); }
+            14%, 86% { transform:rotate(36deg); }
+            16%, 84% { transform:rotate(24deg); }
+            18%, 82% { transform:rotate(29deg); }
+            20%, 80% { transform:rotate(30deg); }
+        }
+        @keyframes zqs-idle-phone-arm {
+            0%, 3%, 97%, 100% { transform:rotate(-172deg); }
+            9%, 11%, 89%, 91% { transform:rotate(-194deg); }
+            14%, 86% { transform:rotate(-200deg); }
+            16%, 84% { transform:rotate(-240deg); }
+            18%, 82% { transform:rotate(-196deg); }
+            20%, 28%, 39%, 53%, 63%, 72%, 80% { transform:rotate(-145deg); }
+            33%, 58%, 75% { transform:rotate(-149deg); }
+        }
+        /* The torso masks the retrieval. Move the rigid phone and paw in front
+           only after they have cleared the side, without turning the sprite. */
+        @keyframes zqs-idle-use-phone {
+            0%, 11%, 89%, 100% {
+                left:54.52%;top:76.81%;transform:rotate(7deg) perspective(130px) rotateY(0deg);
+            }
+            14%, 86% { left:67.05%;top:77.79%;transform:rotate(15deg) perspective(130px) rotateY(2deg); }
+            16%, 84% { left:76.68%;top:79.15%;transform:rotate(13deg) perspective(130px) rotateY(-8deg); }
+            18%, 82% { left:68.28%;top:76.3%;transform:rotate(4deg) perspective(130px) rotateY(-12deg); }
+            20%, 28%, 39%, 53%, 63%, 72%, 80% {
+                left:66.37%;top:67.24%;transform:rotate(-10deg) perspective(130px) rotateY(-14deg);
+            }
+            33%, 58%, 75% { left:66.2%;top:67.97%;transform:rotate(-7deg) perspective(130px) rotateY(-17deg); }
+        }
+        @keyframes zqs-idle-phone-depth {
+            0%, 16%, 95%, 100% { z-index:5; }
+            6%, 84% { z-index:0; }
+        }
+        @keyframes zqs-idle-phone-grip {
+            0%, 91%, 100% { visibility:hidden; }
+            11% { visibility:visible; }
+        }
+        @keyframes zqs-idle-phone-wrist {
+            0%, 4%, 96%, 100% {
+                clip-path:polygon(76% 36%,100% 36%,100% 61.6%,80% 62.3%,76.1% 61.1%,74% 59.4%,76% 56%);
+            }
+            8%, 93% {
+                clip-path:polygon(76% 43%,100% 43%,100% 61.6%,80% 62.3%,76.1% 61.1%,74% 59.4%,76% 56%);
+            }
+            10.5%, 90.5% {
+                clip-path:polygon(76% 51%,100% 51%,100% 61.6%,80% 62.3%,76.1% 61.1%,74% 59.4%,76% 56%);
+            }
+        }
+        @keyframes zqs-idle-phone-head {
+            0%, 4%, 96%, 100% { transform:none; }
+            10%, 13%, 87%, 90% { transform:translate(1.7%,2.2%) rotate(4deg); }
+            20%, 29%, 42%, 57%, 69%, 80% { transform:translate(1%,1.4%) rotate(8deg); }
+            34%, 74% { transform:translate(1.3%,2.1%) rotate(10deg); }
+            47%, 51% { transform:var(--zqs-phone-glance-head, translate(1%,1.4%) rotate(8deg)); }
+        }
+        @keyframes zqs-idle-look-at-phone {
+            0%, 4%, 96%, 100% { transform:none; }
+            10%, 13%, 87%, 90% { transform:translate(3.3%,3.6%) scaleY(.9); }
+            20%, 30.4%, 31.9%, 42%, 56%, 65.6%, 67.1%, 80% { transform:translate(2.8%,3.8%) scaleY(.88); }
+            31.15%, 66.35% { transform:translate(2.8%,3.8%) scaleY(.08); }
+            47%, 51% { transform:var(--zqs-phone-glance-eyes, translate(2.8%,3.8%) scaleY(.88)); }
+        }
+        @keyframes zqs-idle-scratch-shoulder {
+            0%, 14%, 83%, 100% { transform:none; }
+            34%, 70% { transform:rotate(111deg); }
+            40%, 49%, 58%, 67% { transform:rotate(113deg); }
+            44%, 53%, 62% { transform:rotate(109deg); }
+        }
+        @keyframes zqs-idle-scratch-arm {
+            0%, 14%, 83%, 100% { transform:none; }
+            34%, 70% { transform:rotate(8deg); }
+            40%, 49%, 58%, 67% { transform:rotate(12deg) translateX(.7%); }
+            44%, 53%, 62% { transform:rotate(3deg) translateX(-.6%); }
+        }
+        @keyframes zqs-idle-scratch-head {
+            0%, 14%, 83%, 100% { transform:none; }
+            34%, 70% { transform:translate(-1%,.6%) rotate(-6deg); }
+        }
+        @keyframes zqs-idle-scratch-lines {
+            0%, 35%, 44%, 53%, 62%, 72%, 100% { opacity:0;transform:none; }
+            40%, 49%, 58%, 67% { opacity:.9;transform:translate(-10%,-8%); }
+        }
+        @keyframes zqs-idle-bored-eyes {
+            0%, 9%, 84%, 100% { transform:none; }
+            24%, 63% { transform:translate(-1.5%,.5%) scaleY(.56); }
+            68%, 71% { transform:translate(-1.5%,.5%) scaleY(.08); }
+        }
+        /* Move props around the side before bringing them in front of the torso. */
+        @keyframes zqs-idle-prop-depth {
+            0%, 24%, 95%, 100% { z-index:5; }
+            7%, 86% { z-index:0; }
+        }
+        @keyframes zqs-idle-prop-visible {
+            0%, 93%, 100% { visibility:hidden; }
+            12% { visibility:visible; }
+        }
+        @keyframes zqs-idle-prop-wrist {
+            0%, 6%, 98%, 100% {
+                clip-path:polygon(76% 36%,100% 36%,100% 61.6%,80% 62.3%,76.1% 61.1%,74% 59.4%,76% 56%);
+            }
+            12%, 93% {
+                clip-path:polygon(76% 51%,100% 51%,100% 61.6%,80% 62.3%,76.1% 61.1%,74% 59.4%,76% 56%);
+            }
+        }
+        @keyframes zqs-idle-trumpet-shoulder {
+            0%, 4%, 98%, 100% { transform:rotate(19deg); }
+            10%, 12%, 92%, 94% { transform:rotate(84deg); }
+            20%, 84% { transform:rotate(36deg); }
+            33%, 43%, 54%, 62%, 72% { transform:rotate(-5deg); }
+            48%, 67% { transform:rotate(-3deg); }
+        }
+        @keyframes zqs-idle-trumpet-arm {
+            0%, 4%, 98%, 100% { transform:rotate(-172deg); }
+            10%, 12%, 92%, 94% { transform:rotate(-194deg); }
+            20%, 84% { transform:rotate(-200deg); }
+            33%, 43%, 54%, 62%, 72% { transform:rotate(-79deg); }
+            48%, 67% { transform:rotate(-82deg); }
+        }
+        @keyframes zqs-idle-trumpet-place {
+            0%, 12%, 92%, 100% { transform:rotate(112deg) perspective(120px) rotateY(72deg); }
+            20%, 84% { transform:rotate(171deg) perspective(120px) rotateY(25deg); }
+            33%, 43%, 54%, 62%, 72% { transform:rotate(79deg) perspective(120px) rotateY(-7deg); }
+            48%, 67% { transform:rotate(78deg) perspective(120px) rotateY(-12deg); }
+        }
+        @keyframes zqs-idle-trumpet-support {
+            0%, 13%, 89%, 100% { transform:none; }
+            23%, 81% { transform:rotate(-77deg); }
+            33%, 72% { transform:rotate(-136deg); }
+        }
+        @keyframes zqs-idle-trumpet-support-arm {
+            0%, 14%, 89%, 100% { transform:none; }
+            23%, 81% { transform:rotate(-13deg); }
+            33%, 72% { transform:rotate(-32deg); }
+        }
+        @keyframes zqs-idle-trumpet-head {
+            0%, 18%, 87%, 100% { transform:none; }
+            33%, 45%, 56%, 72% { transform:translate(1%,.6%) rotate(2deg); }
+            49%, 66% { transform:translate(.6%,1.3%) rotate(4deg); }
+        }
+        @keyframes zqs-idle-trumpet-mouth {
+            0%, 31%, 74%, 100% { opacity:0; }
+            33%, 72% { opacity:1; }
+        }
+        @keyframes zqs-idle-trumpet-valves {
+            0%, 33%, 39%, 48%, 54%, 62%, 69%, 100% { transform:none; }
+            36%, 45%, 51%, 58%, 66% { transform:translateY(17%); }
+        }
+        @keyframes zqs-idle-trumpet-notes {
+            0%, 34%, 50%, 66%, 100% { opacity:0;transform:translate(0,0) rotate(-8deg); }
+            37%, 53%, 69% { opacity:1; }
+            47%, 63%, 79% { opacity:0;transform:translate(50%,-145%) rotate(10deg); }
+        }
+        @keyframes zqs-idle-banana-shoulder {
+            0%, 4%, 98%, 100% { transform:rotate(19deg); }
+            10%, 12%, 92%, 94% { transform:rotate(84deg); }
+            19%, 28%, 87% { transform:rotate(24deg); }
+            32%, 39%, 51%, 54%, 67%, 70%, 82% { transform:rotate(30deg); }
+            44%, 46% { transform:rotate(20deg); }
+            59%, 62% { transform:rotate(9deg); }
+            74%, 77% { transform:rotate(-4deg); }
+        }
+        @keyframes zqs-idle-banana-arm {
+            0%, 4%, 98%, 100% { transform:rotate(-172deg); }
+            10%, 12%, 92%, 94% { transform:rotate(-194deg); }
+            19%, 28%, 87% { transform:rotate(-240deg); }
+            32%, 39%, 51%, 54%, 67%, 70%, 82% { transform:rotate(-145deg); }
+            44%, 46% { transform:rotate(-121deg); }
+            59%, 62% { transform:rotate(-112deg); }
+            74%, 77% { transform:rotate(-96deg); }
+        }
+        @keyframes zqs-idle-banana-place {
+            0%, 12%, 92%, 100% { transform:rotate(115deg); }
+            19%, 28%, 87% { transform:rotate(219deg); }
+            32%, 39%, 51%, 54%, 67%, 70%, 82% { transform:rotate(117deg); }
+            44%, 46% { transform:rotate(76deg); }
+            59%, 62% { transform:rotate(70deg); }
+            74%, 77% { transform:rotate(65deg); }
+        }
+        @keyframes zqs-idle-banana-peel-shoulder {
+            0%, 23%, 40%, 100% { transform:none; }
+            29%, 32% { transform:rotate(-151deg); }
+            36% { transform:rotate(-110deg); }
+        }
+        @keyframes zqs-idle-banana-peel-arm {
+            0%, 23%, 40%, 100% { transform:none; }
+            29%, 32% { transform:rotate(-27deg); }
+            36% { transform:rotate(8deg); }
+        }
+        @keyframes zqs-idle-banana-unpeeled {
+            0%, 32%, 100% { visibility:hidden; }
+            12% { visibility:visible; }
+        }
+        @keyframes zqs-idle-banana-bites {
+            0%, 76%, 100% { visibility:hidden; }
+            32% { visibility:visible;mask-image:none; }
+            45% { visibility:visible;mask-image:linear-gradient(transparent 25%,#000 25%); }
+            61% { visibility:visible;mask-image:linear-gradient(transparent 54%,#000 54%); }
+        }
+        @keyframes zqs-idle-banana-peel-visible {
+            0%, 93%, 100% { visibility:hidden; }
+            32% { visibility:visible; }
+        }
+        @keyframes zqs-idle-banana-peel-left {
+            0%, 32% { transform:rotate(-75deg); }
+            41%, 100% { transform:rotate(69deg); }
+        }
+        @keyframes zqs-idle-banana-peel-right {
+            0%, 32% { transform:rotate(-131deg); }
+            41%, 100% { transform:rotate(-43deg); }
+        }
+        @keyframes zqs-idle-banana-head {
+            0%, 20%, 88%, 100% { transform:none; }
+            34%, 51%, 67%, 82% { transform:translate(.6%,.7%) rotate(5deg); }
+            44%, 59%, 74% { transform:translate(2%,2%) rotate(8deg); }
+        }
+        @keyframes zqs-idle-banana-chew {
+            0%, 40%, 52%, 56%, 68%, 71%, 84%, 100% { opacity:0;transform:scaleY(.5); }
+            43%, 58%, 73% { opacity:1;transform:scaleY(1.13); }
+            46%, 61%, 76% { opacity:1;transform:scaleY(.4); }
+            48%, 64%, 79% { opacity:1;transform:scaleY(.78); }
+        }
+        @keyframes zqs-idle-banana-eyes {
+            0%, 20%, 90%, 100% { transform:none; }
+            30%, 43%, 47%, 58%, 62%, 73%, 77%, 84% { transform:translate(2%,1%) scaleY(.87); }
+            45%, 60%, 75% { transform:translate(2%,1%) scaleY(.17); }
+        }
         .zqs-mascot-inspecting, .zqs-mascot-stage {
             --zqs-mascot-cycle:5.4s;
             --zqs-mascot-hop-cycle:var(--zqs-mascot-cycle);
@@ -1932,8 +3088,17 @@ function ensureWindowStyles(doc) {
         @media (prefers-reduced-motion:reduce) {
             #zqs-overlay button { transition:none; }
             .zqs-mascot-character .zqs-mascot-eyes, .zqs-mascot-character::after,
-            .zqs-mascot-reading-head::after { display:none; }
-            .zqs-mascot-character:not(.zqs-mascot-reading) .zqs-mascot-arm, .zqs-mascot-leg { display:none; }
+            .zqs-mascot-reading-head::after, .zqs-mascot-idle-head::after { display:none; }
+            .zqs-mascot-character:not(.zqs-mascot-reading,.zqs-mascot-idle) .zqs-mascot-arm,
+            .zqs-mascot-leg { display:none; }
+            .zqs-mascot-idle :is(.zqs-mascot-idle-shoulder, .zqs-mascot-arm, .zqs-mascot-idle-head,
+                .zqs-mascot-phone-hold, .zqs-mascot-hand,
+                .zqs-mascot-idle-left-shoulder, .zqs-mascot-idle-left-forearm, .zqs-mascot-scratch-lines,
+                .zqs-mascot-idle-mouth, .zqs-mascot-idle-trumpet, .zqs-mascot-trumpet-note, .zqs-mascot-trumpet-valve,
+                .zqs-mascot-idle-banana, .zqs-mascot-banana-skin, .zqs-mascot-banana-fruit, .zqs-mascot-banana-peel) {
+                animation-name:none!important;
+            }
+            .zqs-mascot-jump, .zqs-mascot-jump * { animation:none!important; }
             .zqs-mascot-body, .zqs-mascot-finished-body { clip-path:none; }
             .zqs-mascot-inspecting, .zqs-mascot-stage:has(> .zqs-mascot-inspecting:not([hidden]))::after { animation:none; }
             .zqs-mascot-reading .zqs-mascot-arm, .zqs-mascot-reading-head, .zqs-mascot-book-hold, .zqs-mascot-book-turn,
@@ -1963,12 +3128,6 @@ function animateOpenButton(button) {
 }
 
 function animateSearchWindow(overlay, shell, launchRect) {
-    let win = overlay.ownerDocument.defaultView;
-    let animationToken = (overlay.zqsAnimationToken || 0) + 1;
-    overlay.zqsAnimationToken = animationToken;
-    overlay.classList.remove("zqs-entering");
-    void overlay.offsetWidth;
-    overlay.classList.add("zqs-entering");
     let target = shell.getBoundingClientRect();
     let fromButton = launchRect?.width > 0 && launchRect?.height > 0 && target.width > 0;
     let scale = fromButton ? .16 : .86;
@@ -1976,30 +3135,33 @@ function animateSearchWindow(overlay, shell, launchRect) {
         ? launchRect.left + launchRect.width / 2 - (target.left + target.width / 2) : 0;
     let dy = fromButton
         ? launchRect.top + launchRect.height / 2 - (target.top + target.height / 2) : 0;
-    shell.style.transition = "none";
     shell.style.transformOrigin = "center center";
     overlay.zqsLaunchTransform = `translate3d(${dx}px,${dy}px,0) scale(${scale})`;
     overlay.zqsLaunchOpacity = fromButton ? ".35" : "0";
-    shell.style.transform = overlay.zqsLaunchTransform;
-    shell.style.opacity = overlay.zqsLaunchOpacity;
-    void shell.offsetWidth;
-    let frame = win.requestAnimationFrame?.bind(win) || (callback => setTimeout(callback, 16));
-    frame(() => frame(() => {
-        if (overlay.zitatlotseClosing || overlay.zqsAnimationToken !== animationToken) return;
-        shell.style.transition = "transform .48s cubic-bezier(.2,.85,.25,1),opacity .25s ease-out";
-        shell.style.opacity = "1";
-        shell.style.transform = "translate3d(0,0,0) scale(1)";
-    }));
+    // Keep the interactive controls at their final position throughout the entrance.
+    // The launcher transform is only used after pointer input has been disabled on close.
+    overlay.classList.add("zqs-entering");
 }
 
-function dismissSearchWindow(doc, overlay, escapeHandler, shell = null, reverse = false) {
+function dismissSearchWindow(doc, overlay, escapeHandler, shell, onClosed) {
     if (overlay.zitatlotseClosing) return;
     overlay.zitatlotseClosing = true;
-    overlay.zqsAnimationToken = (overlay.zqsAnimationToken || 0) + 1;
-    lastPanelCloseAt = Date.now();
+    // Let the launcher receive a new click while the old panel animates out.
+    overlay.inert = true;
+    overlay.style.pointerEvents = "none";
+    if (shell) shell.style.pointerEvents = "none";
     doc.removeEventListener("keydown", escapeHandler, true);
     overlay.classList.remove("zqs-entering");
-    if (reverse && shell && overlay.zqsLaunchTransform) {
+    let removalTimer;
+    const removeOverlay = () => {
+        if (!overlay.zitatlotseFinishClose) return;
+        delete overlay.zitatlotseFinishClose;
+        clearTimeout(removalTimer);
+        overlay.remove();
+        onClosed?.();
+    };
+    overlay.zitatlotseFinishClose = removeOverlay;
+    if (shell && overlay.zqsLaunchTransform) {
         let currentOpacity = doc.defaultView?.getComputedStyle?.(overlay).opacity || "1";
         overlay.style.animation = "none";
         overlay.style.opacity = currentOpacity;
@@ -2009,10 +3171,10 @@ function dismissSearchWindow(doc, overlay, escapeHandler, shell = null, reverse 
         shell.style.transform = overlay.zqsLaunchTransform;
         shell.style.opacity = overlay.zqsLaunchOpacity || "0";
         overlay.style.opacity = "0";
-        setTimeout(() => overlay.remove(), 490);
+        removalTimer = setTimeout(removeOverlay, 490);
     } else {
         overlay.classList.add("zqs-leaving");
-        setTimeout(() => overlay.remove(), 170);
+        removalTimer = setTimeout(removeOverlay, 170);
     }
 }
 
@@ -2074,17 +3236,302 @@ function makeProgress(parent) {
     };
 }
 
-function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.userLibraryID,
-    tab = "chat", launchButton = null) {
+function statisticsSummary(searches) {
+    const result = {completed:0, failed:0, elapsed_ms:0, rag:{requests:0,total_ms:0},
+        api:{requests:0,total_ms:0}, usage:statisticsUsage(), models:new Map()};
+    for (const search of searches) {
+        if (search.completed) {
+            result.completed++;
+            result.elapsed_ms += search.elapsed_ms;
+        } else result.failed++;
+        for (const metric of ["rag", "api"]) {
+            result[metric].requests += search[metric].requests;
+            result[metric].total_ms += search[metric].total_ms;
+        }
+        for (const field of Object.keys(result.usage)) result.usage[field] += search.usage[field];
+        for (const model of search.models) {
+            const key = model.provider + ":" + model.model;
+            const totals = result.models.get(key) || {provider:model.provider, model:model.model, ...statisticsUsage()};
+            for (const field of Object.keys(result.usage)) totals[field] += model[field];
+            result.models.set(key, totals);
+        }
+    }
+    return result;
+}
+
+function statisticsCost(key, group, prices) {
+    if (!Object.hasOwn(API_PROVIDERS, group.provider) || !group.reported_calls) return null;
+    const price = prices[key] ?? DEFAULT_TOKEN_PRICES[key];
+    if (!price) return null;
+    return (group.input_tokens * price.input + group.output_tokens * price.output) / 1000000;
+}
+
+function drawStatisticsChart(add, parent, title, buckets, average, formatTime) {
+    const card = add(parent, "section", undefined, "min-width:0;padding:12px;border:1px solid var(--zqs-line);border-radius:8px;");
+    add(card, "strong", title);
+    const points = buckets.map(({label, totals}) => ({label, value:average(totals)}));
+    const values = points.filter(({value}) => value != null);
+    if (!values.length) {
+        add(card, "p", ui("Noch keine Messwerte.", "No measurements yet."), "color:var(--zqs-muted);");
+        return;
+    }
+    const max = Math.max(...values.map(({value}) => value), 1);
+    add(card, "small", ui("Skala bis ", "Scale up to ") + formatTime(max),
+        "display:block;margin-top:3px;color:var(--zqs-muted);");
+    const plot = add(card, "div", undefined,
+        "display:flex;align-items:end;height:108px;gap:4px;padding-top:8px;border-bottom:1px solid var(--zqs-border);");
+    plot.setAttribute("role", "img");
+    plot.setAttribute("aria-label", title + ". " + values.map(({label,value}) => label + " · " + formatTime(value)).join(", "));
+    for (const {label, value} of points) {
+        const bar = add(plot, "div", undefined, "flex:1;min-width:0;border-radius:4px 4px 0 0;" +
+            (value == null ? "height:2px;background:var(--zqs-line);" :
+                `height:${Math.max(3, value * 100 / max)}%;background:var(--zqs-cyan);`));
+        bar.title = label + " · " + (value == null ? ui("Keine Daten", "No data") : formatTime(value));
+    }
+    const axis = add(card, "div", undefined, "display:flex;justify-content:space-between;gap:8px;margin-top:5px;color:var(--zqs-muted);font-size:11px;");
+    add(axis, "span", points[0].label);
+    if (points.length > 1) add(axis, "span", points.at(-1).label);
+}
+
+function addStatisticsSettings(parent, win, libraryID, options) {
+    const {add, cardStyle, rowStyle, inputStyle, buttonStyle} = options;
+    const card = add(parent, "section", undefined, cardStyle, "zqs-statistics-settings");
+    add(card, "strong", ui("Suchstatistiken", "Search statistics"), "font-size:17px;");
+    const label = add(card, "label", undefined, rowStyle + "cursor:pointer;");
+    const enabled = add(label, "input", undefined,
+        "appearance:auto;width:18px;height:18px;margin:0;accent-color:var(--zqs-cyan);", "zqs-save-statistics");
+    enabled.setAttribute("type", "checkbox");
+    enabled.checked = Zotero.Prefs.get(STATISTICS_PREF, true) === true;
+    add(label, "span", ui("Statistiken speichern", "Save statistics"));
+    add(card, "p", ui(
+        "Speichert lokal Messwerte zu neuen Suchen ohne Suchtexte, Zitate und PDF-Inhalte. Ausschalten pausiert die Aufzeichnung.",
+        "Saves measurements from new searches locally, excluding search text, quotations and PDF content. Turning this off pauses recording."),
+        "line-height:1.5;color:var(--zqs-muted);");
+    const details = add(card, "details", undefined, undefined, "zqs-statistics");
+    add(details, "summary", ui("Statistiken öffnen", "Open statistics"), "cursor:pointer;font-weight:700;");
+    const filters = add(details, "div", undefined, rowStyle + "margin-top:12px;");
+    function selectFilter(name, id, choices) {
+        const group = add(filters, "label", undefined, rowStyle);
+        add(group, "span", name);
+        const select = add(group, "select", undefined, inputStyle + "width:auto;", id);
+        for (const [value,text] of choices) add(select, "option", text).value = value;
+        select.value = choices[0][0];
+        select.addEventListener("change", () => refresh());
+        return select;
+    }
+    const period = selectFilter(ui("Zeitraum", "Period"), "zqs-statistics-period", [
+        ["30", ui("Letzte 30 Tage", "Last 30 days")], ["7", ui("Letzte 7 Tage", "Last 7 days")],
+        ["90", ui("Letzte 90 Tage", "Last 90 days")], ["all", ui("Gespeicherter Verlauf", "Saved history")],
+    ]);
+    const modeNames = {direct:ui("Direkte Suche", "Direct search"), chat:ui("KI-Suche", "AI search"),
+        evidence:ui("Belegsuche", "Evidence search")};
+    const searchType = selectFilter(ui("Suchart", "Search type"), "zqs-statistics-mode",
+        [["all", ui("Alle Sucharten", "All search types")], ...Object.entries(modeNames)]);
+    const erase = add(filters, "button", ui("Verlauf löschen", "Clear history"), buttonStyle);
+    erase.setAttribute("type", "button");
+    const note = add(details, "p", "", "color:var(--zqs-muted);", "zqs-statistics-note");
+    note.setAttribute("role", "status");
+    const libraryBox = add(details, "div", undefined, "margin:8px 0;", "zqs-statistics-library");
+    const dashboard = add(details, "div", undefined, undefined, "zqs-statistics-dashboard");
+    const number = new Intl.NumberFormat(uiLang(), {maximumFractionDigits:2});
+    const money = new Intl.NumberFormat(uiLang(), {style:"currency", currency:"USD", maximumFractionDigits:6});
+    const dateFormat = new Intl.DateTimeFormat(uiLang(), {day:"numeric", month:"short", timeZone:"UTC"});
+    const formatTime = ms => ms == null ? "—" : ms >= 1000 ? number.format(ms / 1000) + " s" : number.format(ms) + " ms";
+    let revision = 0, closed = false, size;
+
+    function renderLibrary(itemCounts, index) {
+        libraryBox.replaceChildren();
+        add(libraryBox, "strong", ui("Bibliothek heute", "Library today"));
+        let parts = [];
+        if (itemCounts) parts.push(number.format(itemCounts.references) + ui(" Literaturangaben", " references"),
+            number.format(itemCounts.pdfs) + ui(" PDF-Anhänge", " PDF attachments"));
+        if (index) {
+            parts.push(number.format(index.documents) + ui(" indexierte PDFs", " indexed PDFs"),
+                number.format(index.chunks) + ui(" Text-Chunks", " text chunks"));
+            if (Number.isFinite(index.pdf_bytes)) parts.push(number.format(index.pdf_bytes / 1000000) +
+                ui(" MB indexierte Originaldateien", " MB of indexed originals"));
+        } else parts.push(ui("Indexstand derzeit nicht verfügbar", "Index status currently unavailable"));
+        add(libraryBox, "p", parts.join(" · "), "margin:4px 0 12px;color:var(--zqs-muted);");
+    }
+
+    function loadSize(id) {
+        return Promise.all([
+            Zotero.Items.getAll(id).then(items => {
+                let references = 0, pdfs = 0;
+                for (const item of items) {
+                    if (item.deleted) continue;
+                    if (item.isRegularItem()) references++;
+                    else if (item.isAttachment() && (item.attachmentContentType === "application/pdf" ||
+                        /\.pdf$/i.test(item.attachmentFilename || ""))) pdfs++;
+                }
+                return {references, pdfs};
+            }).catch(() => null),
+            getServiceJSON("/status?library_id=" + id).catch(() => null),
+        ]);
+    }
+
+    function renderTokens(container, totals, prices) {
+        const groups = [...totals.models.entries()].sort(([,a],[,b]) =>
+            b.input_tokens + b.output_tokens - a.input_tokens - a.output_tokens);
+        const costs = groups.map(([key, group]) => statisticsCost(key, group, prices)).filter(value => value != null);
+        const priced = costs.length ? money.format(costs.reduce((sum,cost) => sum + cost, 0)) : "—";
+        const missing = groups.reduce((sum,[key, group]) => sum + (Object.hasOwn(API_PROVIDERS, group.provider)
+            ? group.calls - (statisticsCost(key, group, prices) == null ? 0 : group.reported_calls) : 0), 0);
+        add(container, "p", ui("Gemeldete Tokens", "Reported tokens") + " · " +
+            number.format(totals.usage.input_tokens + totals.usage.output_tokens) + ui(" gesamt", " total") + " · " +
+            number.format(totals.usage.input_tokens) + ui(" Eingabe", " input") + " · " +
+            number.format(totals.usage.output_tokens) + ui(" Ausgabe", " output"));
+        add(container, "p", ui("Geschätzte API-Kosten", "Estimated API costs") + " · " + priced +
+            (missing ? " · " + number.format(missing) + ui(" API-Aufrufe ohne Schätzung", " API calls without an estimate") : ""));
+        if (totals.usage.reported_calls < totals.usage.calls) add(container, "p",
+            ui("Tokenwerte gemeldet für ", "Tokens reported for ") + number.format(totals.usage.reported_calls) +
+            "/" + number.format(totals.usage.calls) + ui(" Modellaufrufe.", " model calls."), "color:var(--zqs-muted);");
+        if (!groups.length) return;
+        const rates = add(container, "details");
+        add(rates, "summary", ui("Tokens und Tarife je Modell", "Tokens and rates by model"), "cursor:pointer;");
+        add(rates, "p", ui(
+            "Tarife in USD je 1 Mio. Tokens. Schätzungen verwenden die hier eingestellten Tarife und die gemeldeten Tokens. DeepSeek ist mit den Spitzentarifen vorbelegt. Cache-Rabatte, Steuern, Abos und Stromkosten sind ausgenommen. Bei abgebrochenen Suchen können Werte fehlen.",
+            "Rates are in USD per million tokens. Estimates use the rates shown here and reported tokens. DeepSeek defaults use peak rates. Cache discounts, taxes, subscriptions and electricity are excluded. Cancelled searches may be missing."),
+            "line-height:1.5;color:var(--zqs-muted);");
+        for (const [key, group] of groups) {
+            const modelRow = add(rates, "section", undefined, "border-top:1px solid var(--zqs-line);padding:10px 0;");
+            add(modelRow, "strong", (API_PROVIDERS[group.provider] || (group.provider === "chatgpt" ? "ChatGPT" : "Ollama")) +
+                " · " + (group.model || ui("Modell unbekannt", "Unknown model")), "overflow-wrap:anywhere;");
+            const estimate = statisticsCost(key, group, prices);
+            add(modelRow, "p", number.format(group.input_tokens) + ui(" Eingabe", " input") + " · " +
+                number.format(group.output_tokens) + ui(" Ausgabe", " output") +
+                (estimate == null ? "" : " · " + money.format(estimate)), "margin:5px 0;color:var(--zqs-muted);");
+            if (!Object.hasOwn(API_PROVIDERS, group.provider) || !group.model) continue;
+            const row = add(modelRow, "div", undefined, rowStyle);
+            const price = prices[key] ?? DEFAULT_TOKEN_PRICES[key];
+            const fields = ["input", "output"].map((direction, index) => {
+                const fieldLabel = add(row, "label", undefined, rowStyle);
+                add(fieldLabel, "span", index ? ui("Ausgabe", "Output") : ui("Eingabe", "Input"));
+                const field = add(fieldLabel, "input", undefined, inputStyle + "width:100px;");
+                field.setAttribute("inputmode", "decimal");
+                field.value = price ? String(price[direction]) : "";
+                return field;
+            });
+            const save = add(row, "button", ui("Tarif speichern", "Save rate"), buttonStyle);
+            save.setAttribute("type", "button");
+            save.addEventListener("click", async () => {
+                const values = fields.map(field => field.value.trim().replace(",", "."));
+                if (!values.every(value => /^\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value)))) {
+                    note.textContent = ui("Bitte zwei gültige, nichtnegative Tarife eingeben.", "Enter two valid, non-negative rates.");
+                    return;
+                }
+                try {
+                    await updateStatistics(data => {data.prices[key] = {input:Number(values[0]), output:Number(values[1])};});
+                } catch (error) { note.textContent = error.message; }
+            });
+        }
+    }
+
+    function render(data, id) {
+        const MS_PER_DAY = 86400000;
+        const today = Date.parse(statisticsDay());
+        const min = period.value === "all" ? -Infinity : today - (Number(period.value) - 1) * MS_PER_DAY;
+        const searches = data.searches.filter(search => search.libraryID === id &&
+            (searchType.value === "all" || search.mode === searchType.value) &&
+            Date.parse(search.day) >= min && Date.parse(search.day) <= today);
+        erase.disabled = data.searches.length === 0;
+        const tariffsOpen = dashboard.querySelector?.("details")?.open;
+        dashboard.replaceChildren();
+        note.textContent = (enabled.checked ? ui("Aufzeichnung aktiv.", "Recording enabled.")
+            : ui("Aufzeichnung pausiert.", "Recording paused.")) + " " +
+            ui("Gespeichert werden bis zu 5.000 Suchen über alle Bibliotheken.", "Up to 5,000 searches are saved across all libraries.");
+        if (!searches.length) {
+            add(dashboard, "p", ui("Für diese Auswahl gibt es noch keine Suchstatistiken.", "There are no search statistics for this selection yet."));
+            return;
+        }
+        const totals = statisticsSummary(searches);
+        const searchAverage = t => t.completed ? t.elapsed_ms / t.completed : null;
+        const average = key => t => t[key].requests ? t[key].total_ms / t[key].requests : null;
+        const kpis = add(dashboard, "div", undefined, "display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin-bottom:12px;");
+        for (const [label,value] of [
+            [ui("Erfolgreiche Suchen", "Completed searches"), number.format(totals.completed)],
+            [ui("Ø Suchzeit", "Avg. search time"), formatTime(searchAverage(totals))],
+            [ui("Ø RAG-Antwortzeit", "Avg. RAG response"), formatTime(average("rag")(totals))],
+            [ui("Ø API-Antwortzeit", "Avg. API response"), formatTime(average("api")(totals))],
+        ]) {
+            const tile = add(kpis, "div", undefined, "min-width:0;padding:10px;border-radius:8px;background:var(--zqs-inset);");
+            add(tile, "small", label, "display:block;color:var(--zqs-muted);");
+            add(tile, "strong", value, "font-size:19px;");
+        }
+        if (totals.failed) add(dashboard, "small", number.format(totals.failed) +
+            ui(" Suchen ohne abgeschlossenes Ergebnis. Nur erfolgreiche Suchen zählen zur Ø Suchzeit.",
+                " searches without a completed result. Average search time uses completed searches."));
+        const start = Math.max(min, Math.min(...searches.map(search => Date.parse(search.day))));
+        const days = (today - start) / MS_PER_DAY + 1;
+        const bin = Math.max(1, Math.ceil(days / 15));
+        const bins = Array.from({length:Math.ceil(days / bin)}, () => []);
+        for (const search of searches) bins[Math.floor((Date.parse(search.day) - start) / (bin * MS_PER_DAY))].push(search);
+        const buckets = bins.map((entries,index) => ({
+            label:dateFormat.format(start + index * bin * MS_PER_DAY), totals:statisticsSummary(entries),
+        }));
+        const charts = add(dashboard, "div", undefined, "display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr));gap:8px;margin-top:10px;");
+        drawStatisticsChart(add, charts, ui("Suchzeit im Verlauf", "Search time over time"), buckets, searchAverage, formatTime);
+        drawStatisticsChart(add, charts, ui("RAG-Antwortzeit im Verlauf", "RAG response time over time"), buckets, average("rag"), formatTime);
+        drawStatisticsChart(add, charts, ui("API-Antwortzeit im Verlauf", "API response time over time"), buckets, average("api"), formatTime);
+        renderTokens(dashboard, totals, data.prices);
+        const tariffs = dashboard.querySelector?.("details");
+        if (tariffs) tariffs.open = Boolean(tariffsOpen);
+    }
+
+    async function refresh(reloadSize = false) {
+        if (closed || !details.open || parent.style.display === "none") return;
+        const current = ++revision;
+        const id = libraryID();
+        if (reloadSize || id !== size?.id) {
+            libraryBox.textContent = ui("Bibliotheksgröße wird geladen …", "Loading library size…");
+            size = {id, pending:loadSize(id)};
+        }
+        const latestSize = size;
+        latestSize.pending.then(values => {
+            if (!closed && latestSize === size) renderLibrary(...values);
+        });
+        try {
+            await statisticsWrites;
+            const data = await readStatistics();
+            if (current === revision && !closed) render(data, id);
+        } catch (error) {
+            if (current === revision && !closed) {
+                dashboard.replaceChildren();
+                note.textContent = ui("Statistiken konnten nicht geladen werden. ", "Statistics could not be loaded. ") + error.message;
+            }
+        }
+    }
+
+    enabled.addEventListener("change", () => {
+        statisticsGeneration++;
+        Zotero.Prefs.set(STATISTICS_PREF, enabled.checked, true);
+        return refresh();
+    });
+    details.addEventListener("toggle", () => details.open && refresh(true));
+    erase.addEventListener("click", async () => {
+        const message = ui("Den Statistikverlauf aller Bibliotheken löschen? Deine Suchverläufe und Tarifangaben bleiben erhalten.",
+            "Clear statistics for all libraries? Search histories and saved rates are kept.");
+        if (!(typeof Services !== "undefined" ? Services.prompt.confirm(win, "Zitatlotse", message) : win.confirm(message))) return;
+        statisticsGeneration++;
+        try { await updateStatistics(data => {data.searches = [];}); }
+        catch (error) { note.textContent = error.message; }
+    });
+    const onSaved = () => { refresh(); };
+    statisticsListeners.add(onSaved);
+    return {refresh, close() { closed = true; statisticsListeners.delete(onSaved); }};
+}
+
+function openSearchWindow(libraryID, tab = "chat", launchButton = null,
+    win = launchButton?.ownerDocument?.defaultView || Zotero.getMainWindow()) {
     let onSessionChange;
-    let win = Zotero.getMainWindow();
+    let activeTab;
+    libraryID ??= libraryForWindow(win);
     let doc = win.document;
     let launchRect = launchButton?.getBoundingClientRect?.();
     ensureWindowStyles(doc);
     let overlay = doc.getElementById("zqs-overlay");
     if (overlay?.zitatlotseClosing) {
-        if (launchButton) return;
-        overlay.remove();
+        overlay.zitatlotseFinishClose();
         overlay = null;
     }
     if (overlay?.zitatlotseSetLibrary && overlay?.zitatlotseShowTab) {
@@ -2097,7 +3544,6 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         overlay.zitatlotseShowTab(tab);
         return;
     }
-    ensureLocalService().catch(error => Zotero.logError(error));
     if (overlay?.zitatlotseClose) overlay.zitatlotseClose();
     else overlay?.remove();
     const add = (parent, tag, label, css, id) => {
@@ -2127,9 +3573,9 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     let shell = add(overlay, "div", undefined,
         "position:relative;box-sizing:border-box;width:min(850px,100%);max-width:100%;max-height:" + panelMaxHeight + ";min-width:0;min-height:0;flex:none;pointer-events:auto;", "zqs-shell");
     let panel = add(shell, "div", undefined,
-        "box-sizing:border-box;width:100%;max-height:" + panelMaxHeight + ";min-width:0;min-height:0;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;background:var(--zqs-bg);border-radius:10px;box-shadow:0 14px 50px #0006;font:14px system-ui;color:var(--zqs-text);", "zqs-panel");
+        "display:flex;flex-direction:column;box-sizing:border-box;width:100%;height:" + panelMaxHeight + ";min-width:0;min-height:0;overflow:hidden;background:var(--zqs-bg);border-radius:10px;box-shadow:0 14px 50px #0006;font:14px system-ui;color:var(--zqs-text);", "zqs-panel");
     let header = add(panel, "div", undefined,
-        "position:sticky;top:0;z-index:2;display:flex;min-width:0;align-items:center;justify-content:space-between;gap:12px;background:var(--zqs-header);color:var(--zqs-text);padding:16px clamp(10px,2vw,20px);", "zqs-header");
+        "display:flex;flex:none;min-width:0;align-items:center;justify-content:space-between;gap:12px;background:var(--zqs-header);color:var(--zqs-text);padding:16px clamp(10px,2vw,20px);", "zqs-header");
     let brand = add(header, "div", undefined,
         "display:flex;align-items:center;gap:11px;min-width:0;", "zqs-brand");
     let brandTile = add(brand, "span", undefined,
@@ -2166,9 +3612,9 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         win.clearTimeout(searchTimingTimer);
         searchSessionListeners.delete(onSessionChange);
         runtimeListeners.delete(onRuntimeChange);
+        statistics.close();
         doc.removeEventListener("pointerdown", outsidePress, true);
-        dismissSearchWindow(doc, overlay, escapeHandler, shell, true);
-        floatingAssistants.get(win)?.onMenuClosed();
+        dismissSearchWindow(doc, overlay, escapeHandler, shell, () => floatingAssistants.get(win)?.onMenuClosed());
     };
     overlay.zitatlotseClose = closePanel;
     // Firefox renders HTML select choices in a native popup outside the shell.
@@ -2212,13 +3658,14 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     };
     doc.addEventListener("pointerdown", outsidePress, true);
     doc.addEventListener("keydown", escapeHandler, true);
-    let tabs = add(panel, "div", undefined, "display:flex;justify-content:center;align-items:center;flex-wrap:wrap;min-width:0;gap:7px;padding:12px clamp(10px,2vw,20px);border-bottom:1px solid var(--zqs-line);", "zqs-tabs");
+    let tabs = add(panel, "div", undefined, "display:flex;flex:none;justify-content:center;align-items:center;flex-wrap:wrap;min-width:0;gap:7px;padding:12px clamp(10px,2vw,20px);border-bottom:1px solid var(--zqs-line);", "zqs-tabs");
     let chatTab = add(tabs, "button", ui("KI-Suche", "AI search"), buttonStyle, "zqs-chat-tab");
     let searchTab = add(tabs, "button", ui("Direkte Suche", "Direct search"), buttonStyle);
     let savedTab = add(tabs, "button", ui("Gespeicherte Zitate", "Saved quotes"), buttonStyle);
-    let connectionsTab = add(tabs, "button", ui("Verbindungen", "Connections"), buttonStyle);
-    let preferencesTab = add(tabs, "button", ui("Einstellungen", "Settings"), buttonStyle);
-    let main = add(panel, "div", undefined, "box-sizing:border-box;min-width:0;padding:clamp(10px,2vw,20px);");
+    let connectionsTab = add(tabs, "button", ui("Verbindungen", "Connections"), buttonStyle, "zqs-connections-tab");
+    let preferencesTab = add(tabs, "button", ui("Einstellungen", "Settings"), buttonStyle, "zqs-preferences-tab");
+    let main = add(panel, "div", undefined,
+        "flex:1 1 auto;box-sizing:border-box;min-width:0;min-height:0;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;padding:clamp(10px,2vw,20px);", "zqs-main");
     let libraryRow = add(main, "div", undefined, "display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:4px 0 14px;");
     let libraryLabel = add(libraryRow, "label", ui("Bibliothek für Suche und Verarbeitung:",
         "Library for search and processing:"), "font-weight:700;");
@@ -2243,14 +3690,21 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     let activeSearchLanguage = "auto";
     let availableSearchLanguages = {};
     let languageRequest = 0;
-    let serviceState = add(main, "p", ui("Lokaler Suchdienst wird geprüft …", "Checking local search service…"),
-        "padding:10px;border-radius:6px;background:var(--zqs-inset);white-space:normal;");
+    let serviceRow = add(main, "div", undefined, rowStyle);
+    let serviceState = add(serviceRow, "p", ui("Lokaler Suchdienst wird geprüft …", "Checking local search service…"),
+        "flex:1;min-width:0;margin:0;padding:10px;border-radius:6px;background:var(--zqs-inset);white-space:normal;");
+    serviceState.setAttribute("role", "status");
+    let stopService = add(serviceRow, "button", ui("Suchdienst beenden", "Stop search service"),
+        buttonStyle, "zqs-stop-service");
+    stopService.setAttribute("type", "button");
+    stopService.addEventListener("click", () => confirmStopFromMenu(win));
     let serviceProgress = makeProgress(main);
     function onRuntimeChange(state) {
         serviceState.textContent = runtimeMessage(state);
-        if (["ready", "failed"].includes(state.phase)) serviceProgress.stop();
+        stopService.disabled = ["sleeping", "stopping"].includes(state.phase);
+        if (["idle", "ready", "failed", "sleeping", "unresponsive"].includes(state.phase)) serviceProgress.stop();
         else { serviceProgress.start(); serviceProgress.update(state.percent || 0, 100); }
-        serviceState.style.background = state.phase === "failed" ? "var(--zqs-warning-bg)" : state.phase === "ready" ? "var(--zqs-success-bg)" : "var(--zqs-inset)";
+        serviceState.style.background = ["failed", "unresponsive"].includes(state.phase) ? "var(--zqs-warning-bg)" : state.phase === "ready" ? "var(--zqs-success-bg)" : "var(--zqs-inset)";
     }
     runtimeListeners.add(onRuntimeChange);
     onRuntimeChange(runtimeState);
@@ -2275,7 +3729,8 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     completionMascot.classList.add("zqs-mascot-stage");
     completionMascot.setAttribute("aria-hidden", "true");
     addMascotImage(completionMascot, "meadow", "search-meadow.webp");
-    addWavingMascot(completionMascot);
+    const completionWave = addWavingMascot(completionMascot);
+    const completionJump = addSearchCelebration(completionMascot, () => { completionWave.hidden = false; });
     let searchProgress = makeProgress(searchVisual);
     let mascotPointer = null;
     let mascotGazeTimer = null;
@@ -2319,6 +3774,8 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         "line-height:1.5;color:var(--zqs-muted);");
     let chatHistory = add(chatCard, "div", undefined,
         "display:flex;flex-direction:column;gap:10px;max-height:240px;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable;box-sizing:border-box;padding-right:14px;margin:12px 0;", "zqs-chat-history");
+    let preview = add(chatCard, "div", undefined,
+        "display:none;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;padding:8px 12px;margin:6px 0 12px;border-left:3px solid var(--zqs-cyan);", "zqs-answer-preview");
     let chatInput = add(chatCard, "textarea", undefined,
         inputStyle + "min-height:80px;resize:vertical;line-height:1.5;", "zqs-chat-input");
     chatInput.setAttribute("aria-label", ui("Frage an die Bibliothek", "Question for your library"));
@@ -2393,7 +3850,8 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     savedSearch.setAttribute("placeholder", ui("Zitate, Titel und Notizen durchsuchen", "Search quotes, titles and notes"));
     let savedProgress = makeProgress(savedCard);
     let savedResults = add(savedPanel, "div", undefined, cardStyle);
-    let settingsPanel = add(main, "section");
+    let settingsPanel = add(main, "section", undefined, undefined, "zqs-connections-panel");
+    connectionsTab.setAttribute("aria-controls", settingsPanel.id);
     let connectionsCard = add(settingsPanel, "div", undefined, cardStyle);
     add(connectionsCard, "strong", ui("Hinterlegte Verbindungen", "Saved connections"), "font-size:17px;");
     let connectionList = add(connectionsCard, "ul", undefined,
@@ -2460,7 +3918,8 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         "Bei einer Cloud-Suche erhält der gewählte Anbieter die Frage und ausgewählte Fundstellen. Die Belegsuche sendet die zu prüfenden Stellen in Paketen. Planung, Auswertung und weitere Suchrunden verursachen API-Anfragen. Ein Verbindungstest kann eine kleine Anfrage abrechnen.",
         "Cloud search sends the question and selected passages to the provider. Evidence search sends passages for review in batches. Planning, review and follow-up searches use API requests. A connection test may incur a small charge."),
         "color:var(--zqs-muted);");
-    let preferencesPanel = add(main, "section");
+    let preferencesPanel = add(main, "section", undefined, undefined, "zqs-preferences-panel");
+    preferencesTab.setAttribute("aria-controls", preferencesPanel.id);
     let preferencesCard = add(preferencesPanel, "div", undefined, cardStyle);
     add(preferencesCard, "strong", ui("Zitate exportieren", "Export quotations"), "font-size:17px;");
     let citationStyle = field(preferencesCard, ui("Zitierstil", "Citation style"), "select");
@@ -2512,23 +3971,58 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     let optimizedProgress = makeProgress(speedCard);
     let evidenceCard = add(preferencesPanel, "div", undefined, cardStyle);
     add(evidenceCard, "strong", ui("Belegsuche", "Evidence search"), "font-size:17px;");
+    const twoStageLabel = add(evidenceCard, "label", undefined, rowStyle + "margin-top:14px;cursor:pointer;");
+    let twoStage = add(twoStageLabel, "input", undefined,
+        "appearance:auto;width:18px;height:18px;margin:0;accent-color:var(--zqs-cyan);", "zqs-evidence-two-stage");
+    twoStage.setAttribute("type", "checkbox");
+    twoStage.disabled = true;
+    add(twoStageLabel, "span", ui("Zweistufige Belegprüfung (Test)", "Two-stage evidence review (experimental)"));
+    const evidenceHint = add(evidenceCard, "small", undefined,
+        "display:block;color:var(--zqs-muted);line-height:1.5;margin:6px 0 12px;");
+    const providerGroups = new Map();
+    const providerLimits = [
+        ["chatgpt", ui("ChatGPT-Abo", "ChatGPT plan"), 6, 16],
+        ["openai", "OpenAI API", 4, 16],
+        ["anthropic", "Anthropic", 4, 16],
+        ["ollama", "Ollama", 1, 4],
+        ["deepseek", "DeepSeek", 32, 128]
+    ];
+    const showEvidenceOptions = activeProvider => {
+        for (const [name, group] of providerGroups)
+            group.style.display = name === activeProvider ? "block" : "none";
+        const models = activeProvider === "deepseek"
+            ? ui("Für beide Stufen werden unterschiedliche Modelle verwendet. Beide können Kosten verursachen.",
+                "The two stages use different models. Both may incur charges.")
+            : ui("Beide Stufen nutzen dein gewähltes Modell.", "Both stages use your selected model.");
+        evidenceHint.textContent = ui(
+            "Zuerst werden Fundstellen gesichtet, dann mögliche Belege und unklare Fälle genauer geprüft. ",
+            "Passages are screened first. Possible evidence and unclear cases get a closer review. ") +
+            models + ui(" Die Vorauswahl kann Belege übersehen. Bewertungen bleiben bis zu einer Stunde im Speicher. Ausgeschaltet wird jede Stelle neu im Detail geprüft.",
+            " Screening can miss evidence. Assessments stay in memory for up to an hour. Turn off to reassess every passage in detail.");
+    };
     const evidenceNumbers = [
         {key:"evidence_batch_size", id:"zqs-evidence-batch-size", min:0, max:Number.MAX_SAFE_INTEGER, savedValue:16,
             label:ui("Fundstellen pro KI-Anfrage", "Passages per AI request"),
-            hint:ui("Standard sind bis zu 16 Fundstellen je Anfrage. Bei 0 wählt Zitatlotse automatisch bis zu 16 für DeepSeek, 32 für OpenAI und Anthropic sowie 8 für Ollama. Lange Texte können kleinere Pakete erfordern.",
-                "The default is up to 16 passages per request. With 0, Zitatlotse automatically uses up to 16 for DeepSeek, 32 for OpenAI and Anthropic, and 8 for Ollama. Long passages may require smaller batches."),
+            hint:ui("Bei 0 wählt Zitatlotse die Paketgröße automatisch passend zum Anbieter. Lange Texte können kleinere Pakete erfordern.",
+                "Set to 0 to choose the batch size automatically for your provider. Longer passages may require smaller batches."),
             invalid:ui("Bitte eine ganze Zahl ab 0 eingeben.", "Enter a whole number of 0 or greater.")},
-        {key:"evidence_deepseek_concurrency", id:"zqs-evidence-deepseek-concurrency", min:1, max:128, savedValue:32,
-            label:ui("Gleichzeitige DeepSeek-Anfragen", "Concurrent DeepSeek requests"),
-            hint:ui("1 bis 128 gleichzeitige Anfragen für die Belegprüfung mit DeepSeek. Standard sind 32.",
-                "1 to 128 concurrent requests for DeepSeek evidence review. The default is 32."),
-            invalid:ui("Bitte eine ganze Zahl von 1 bis 128 eingeben.", "Enter a whole number from 1 to 128.")},
-        {key:"evidence_deepseek_burst_size", id:"zqs-evidence-deepseek-burst-size", min:1, max:128, savedValue:16,
+        ...providerLimits.map(([name, label, initial, max]) => ({
+            provider:name, key:"evidence_" + name + "_concurrency", id:"zqs-evidence-" + name + "-concurrency",
+            min:1, max, savedValue:initial,
+            label:ui("Gleichzeitige Anfragen · ", "Concurrent requests · ") + label,
+            hint:ui("Pro Belegsuche 1 bis ", "Between 1 and ") + max +
+                ui(" Anfragen gleichzeitig. Standard sind ", " requests per review. Default is ") + initial + ". " +
+                (name === "deepseek" ? ui("Für die zweite Stufe gelten höchstens 10.", "The second stage uses up to 10.")
+                : name === "ollama" ? ui("Mehr Anfragen können deinen Rechner stärker auslasten.", "Higher values may increase local resource use.")
+                : ui("Bei Anfragelimits senkt Zitatlotse die Anzahl für die laufende Suche.", "If throttled, the current review slows down automatically.")),
+            invalid:ui("Bitte eine ganze Zahl von 1 bis ", "Enter a whole number from 1 to ") + max + ui(" eingeben.", ".")
+        })),
+        {provider:"deepseek", key:"evidence_deepseek_burst_size", id:"zqs-evidence-deepseek-burst-size", min:1, max:128, savedValue:16,
             label:ui("DeepSeek-Anfragen bis zur nächsten Pause", "DeepSeek requests before the next pause"),
             hint:ui("Standardmäßig wartet Zitatlotse nach jeweils 16 neu gestarteten Anfragen. Laufende Anfragen werden weiter bearbeitet.",
                 "By default, Zitatlotse pauses after starting 16 requests. Requests already in flight continue."),
             invalid:ui("Bitte eine ganze Zahl von 1 bis 128 eingeben.", "Enter a whole number from 1 to 128.")},
-        {key:"evidence_deepseek_pause", id:"zqs-evidence-deepseek-pause", min:0, max:30, savedValue:1,
+        {provider:"deepseek", key:"evidence_deepseek_pause", id:"zqs-evidence-deepseek-pause", min:0, max:30, savedValue:1,
             label:ui("Pause zwischen DeepSeek-Anfrageblöcken (Sekunden)", "Pause between DeepSeek request groups (seconds)"),
             hint:ui("Standard ist 1 Sekunde. 0 schaltet die festen Pausen ab. Bei einem Anfragelimit wartet Zitatlotse automatisch.",
                 "The default is 1 second. Set 0 to disable scheduled pauses. Zitatlotse backs off automatically after a rate limit."),
@@ -2537,7 +4031,12 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     const validEvidenceNumber = (setting, value) =>
         Number.isSafeInteger(value) && value >= setting.min && value <= setting.max;
     for (let setting of evidenceNumbers) {
-        let input = setting.input = field(evidenceCard, setting.label, "input", setting.id);
+        if (setting.provider && !providerGroups.has(setting.provider)) {
+            providerGroups.set(setting.provider, add(evidenceCard, "div", undefined, "display:none;",
+                "zqs-evidence-" + setting.provider));
+        }
+        const container = providerGroups.get(setting.provider) || evidenceCard;
+        let input = setting.input = field(container, setting.label, "input", setting.id);
         input.setAttribute("aria-label", setting.label);
         input.setAttribute("type", "number");
         input.setAttribute("min", String(setting.min));
@@ -2545,7 +4044,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         input.setAttribute("step", "1");
         input.value = String(setting.savedValue);
         input.disabled = true;
-        add(evidenceCard, "small", setting.hint, "display:block;color:var(--zqs-muted);line-height:1.5;");
+        add(container, "small", setting.hint, "display:block;color:var(--zqs-muted);line-height:1.5;");
     }
     let evidenceProgress = makeProgress(evidenceCard);
     let agentCard = add(preferencesPanel, "div", undefined, cardStyle);
@@ -2597,17 +4096,26 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         "Die Suchzeit läuft vom Absenden bis zum Ergebnis. Die RAG-Antwortzeit misst die erste Antwort des lokalen Suchdienstes je Anfrage. Die API-Antwortzeit mittelt die Dauer vollständig empfangener Antworten von Cloud-Modellen, auch wenn Anfragen parallel laufen.",
         "Search time runs from submission to the result. RAG response time measures the local search service’s first response per query. API response time averages fully received responses from cloud models, including concurrent requests."),
         "margin-bottom:0;line-height:1.5;color:var(--zqs-muted);");
+    const statistics = addStatisticsSettings(preferencesPanel, win, () => currentLibraryID,
+        {add, cardStyle, rowStyle, inputStyle, buttonStyle});
     let mascotCard = add(preferencesPanel, "div", undefined, cardStyle);
-    let mascotLabel = add(mascotCard, "label", undefined, rowStyle + "cursor:pointer;");
-    let showSidebarAssistant = add(mascotLabel, "input", undefined,
-        "appearance:auto;width:18px;height:18px;margin:0;accent-color:var(--zqs-cyan);", "zqs-sidebar-assistant-enabled");
-    showSidebarAssistant.setAttribute("type", "checkbox");
-    showSidebarAssistant.checked = Zotero.Prefs.get(ASSISTANT_VISIBILITY_PREF, true) !== false;
-    add(mascotLabel, "span", ui("Roboter im Zotero-Fenster anzeigen", "Show robot in the Zotero window"));
-    showSidebarAssistant.addEventListener("change", () => {
-        Zotero.Prefs.set(ASSISTANT_VISIBILITY_PREF, showSidebarAssistant.checked, true);
-        for (let assistant of floatingAssistants.values()) assistant.updateVisibility();
-    });
+    for (let [pref, id, label, defaultValue] of [
+        [ASSISTANT_VISIBILITY_PREF, "zqs-sidebar-assistant-enabled",
+            ui("Roboter im Zotero-Fenster anzeigen", "Show robot in the Zotero window"), true],
+        [ASSISTANT_MOVE_PREF, "zqs-sidebar-assistant-movable",
+            ui("Roboter mit gedrückter rechter Maustaste verschieben", "Move robot by holding the right mouse button"), false],
+    ]) {
+        let row = add(mascotCard, "label", undefined, rowStyle + "cursor:pointer;");
+        let checkbox = add(row, "input", undefined,
+            "appearance:auto;width:18px;height:18px;margin:0;accent-color:var(--zqs-cyan);", id);
+        checkbox.setAttribute("type", "checkbox");
+        checkbox.checked = Zotero.Prefs.get(pref, true) ?? defaultValue;
+        add(row, "span", label);
+        checkbox.addEventListener("change", () => {
+            Zotero.Prefs.set(pref, checkbox.checked, true);
+            for (let assistant of floatingAssistants.values()) assistant.updatePreferences();
+        });
+    }
     let embeddingCard = add(preferencesPanel, "div", undefined, cardStyle);
     add(embeddingCard, "strong", ui("Lokales Embedding-Modell", "Local embedding model"), "font-size:17px;");
     let embeddingChoice = field(embeddingCard, ui("Modell für Dokumente und Suchanfragen", "Model for documents and queries"), "select", "zqs-embedding-model");
@@ -2682,7 +4190,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         let selectedLibrary = currentLibraryID;
         try {
             let scope = await collectionSearchScope(selectedLibrary, libraryCollections.get(selectedLibrary) || 0);
-            let result = await request("/search-languages", {library_id:selectedLibrary,...scope});
+            let result = await request("/search-languages", {library_id:selectedLibrary,...scope,warmup:true});
             if (sequence !== languageRequest || selectedLibrary !== currentLibraryID) return;
             availableSearchLanguages = result.languages || {};
             renderSearchLanguages();
@@ -2717,7 +4225,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     };
     modelPlaceholder(ui("Modelle laden …", "Load models…"));
     const updateSelectedItem = () => {
-        let item = Zotero.getActiveZoteroPane()?.getSelectedItems()?.[0];
+        let item = win.ZoteroPane?.getSelectedItems?.()?.[0];
         single.textContent = item?.isAttachment() ? ui("Diese PDF verarbeiten", "Process this PDF")
             : ui("Diesen Eintrag verarbeiten", "Process this item");
         selectedItemLabel.textContent = item
@@ -2770,6 +4278,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         renderSearchSession("direct");
         if (changed) savedSearch.value = "";
         refreshStatus();
+        if (changed) statistics.refresh(true);
         if (savedPanel.style.display !== "none") loadSaved();
     };
     librarySelect.addEventListener("change", () => {
@@ -2777,6 +4286,8 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         report(ui("Bibliothek gewählt: ", "Library selected: ") + Zotero.Libraries.get(currentLibraryID).name + ".");
     });
     overlay.zitatlotseShowTab = name => {
+        let changed = activeTab !== name;
+        activeTab = name;
         let isChat = name === "chat";
         let isConnections = name === "settings";
         let isPreferences = name === "preferences";
@@ -2798,10 +4309,12 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             [connectionsTab,isConnections],[preferencesTab,isPreferences]]) button.setAttribute("aria-pressed", String(active));
         if (isChat || name === "search") renderSearchSession(isChat ? "chat" : "direct");
         else refreshSearchProgress();
-        (isPreferences ? citationStyle : isConnections ? provider : isSaved ? savedSearch : isChat ? chatInput : query).focus();
+        if (changed) main.scrollTop = 0;
+        const focusTarget = isPreferences ? preferencesTab : isConnections ? connectionsTab : isSaved ? savedSearch : isChat ? chatInput : query;
+        focusTarget.focus({preventScroll:true});
         if (isConnections) loadSettings();
         if (isSaved) loadSaved();
-        if (isPreferences) { loadSearchSettings(); loadEmbeddingModels(); }
+        if (isPreferences) { loadSearchSettings(); loadEmbeddingModels(); statistics.refresh(true); }
     };
     const updateCredentialStatus = () => {
         let stored = connectionDetails.api_keys[provider.value] === true;
@@ -2859,6 +4372,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     };
     const renderConnections = saved => {
         savedProvider = saved.provider;
+        showEvidenceOptions(savedProvider);
         connectionDetails = saved.connections || {api_keys: {[saved.provider]:Boolean(saved.has_key)},
             ollama:saved.ollama_model ? {model:saved.ollama_model,url:saved.ollama_url} : null};
         renderConnectionList();
@@ -3042,6 +4556,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     };
     const loadSearchSettings = async () => {
         searchModeChoice.disabled = true;
+        twoStage.disabled = true;
         for (let {input} of evidenceNumbers) input.disabled = true;
         agentEnabled.disabled = agentSteps.disabled = saveAgentSettings.disabled = true;
         agentSettingsProgress.start();
@@ -3055,6 +4570,9 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             searchModeChoice.disabled = false;
             optimizedChoice.checked = saved.latency_optimized === true;
             optimizedChoice.disabled = false;
+            showEvidenceOptions(saved.provider);
+            twoStage.checked = saved.evidence_two_stage !== false;
+            twoStage.disabled = false;
             for (let setting of evidenceNumbers) {
                 if (validEvidenceNumber(setting, saved[setting.key])) setting.savedValue = saved[setting.key];
                 setting.input.value = String(setting.savedValue);
@@ -3166,7 +4684,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         describeEmbedding();
         if (selected === activeEmbedding && force !== true) return;
         let label = embeddingModels.find(entry => entry.id === selected)?.label || selected;
-        if (!confirmEmbeddingChange(label, embeddingDescription.textContent)) {
+        if (!confirmEmbeddingChange(label, embeddingDescription.textContent, win)) {
             embeddingChoice.value = activeEmbedding;
             describeEmbedding();
             return;
@@ -3190,7 +4708,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             embeddingStatus.textContent = ui("Bitte eine Modell-ID und eine Batchgröße von 1 bis 64 eingeben.", "Enter a model ID and a batch size from 1 to 64.");
             return;
         }
-        if (!confirmEmbeddingChange(id, ui("Eigenes Hugging-Face-Modell. Download und Prüfung vor der Neuberechnung.", "Custom Hugging Face model. Download and validation before rebuilding."))) return;
+        if (!confirmEmbeddingChange(id, ui("Eigenes Hugging-Face-Modell. Download und Prüfung vor der Neuberechnung.", "Custom Hugging Face model. Download and validation before rebuilding."), win)) return;
         customLoad.disabled = true;
         embeddingChoice.disabled = true;
         embeddingProgress.start();
@@ -3240,6 +4758,18 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             optimizedChoice.checked = !selected;
             report(ui("Speichern fehlgeschlagen: ", "Save failed: ") + error.message);
         } finally { optimizedChoice.disabled = false; optimizedProgress.stop(); }
+    });
+    twoStage.addEventListener("change", async () => {
+        let selected = twoStage.checked;
+        twoStage.disabled = true;
+        try {
+            let saved = await request("/settings", {evidence_two_stage:selected});
+            if (saved.evidence_two_stage !== selected) throw new Error(ui("Suchdienst aktualisieren.", "Update the search service."));
+            report(ui("Gilt ab der nächsten Belegsuche.", "Applies to the next evidence search."));
+        } catch (error) {
+            twoStage.checked = !selected;
+            report(error.message);
+        } finally { twoStage.disabled = false; }
     });
     for (let setting of evidenceNumbers) setting.input.addEventListener("change", async () => {
         let {input, key} = setting;
@@ -3308,11 +4838,25 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         } catch (error) { report(ui("Speichern fehlgeschlagen: ", "Save failed: ") + error.message); return false; }
         finally { save.disabled = false; settingsProgress.stop(); }
     };
-    chatTab.addEventListener("click", () => overlay.zitatlotseShowTab("chat"));
-    searchTab.addEventListener("click", () => overlay.zitatlotseShowTab("search"));
-    savedTab.addEventListener("click", () => overlay.zitatlotseShowTab("saved"));
-    connectionsTab.addEventListener("click", () => overlay.zitatlotseShowTab("settings"));
-    preferencesTab.addEventListener("click", () => overlay.zitatlotseShowTab("preferences"));
+    for (const [button, name] of [[chatTab,"chat"], [searchTab,"search"], [savedTab,"saved"],
+        [connectionsTab,"settings"], [preferencesTab,"preferences"]]) {
+        button.type = "button";
+        const activate = () => {
+            if (activeTab !== name) overlay.zitatlotseShowTab(name);
+        };
+        // Zotero's native window can consume the click after a mouse press.
+        // Keyboard and touch navigation still use the standard click event.
+        button.addEventListener("pointerdown", event => {
+            if (event.button !== 0 || event.pointerType !== "mouse") return;
+            event.preventDefault();
+            event.stopPropagation();
+            activate();
+        });
+        button.addEventListener("click", event => {
+            event.stopPropagation();
+            activate();
+        });
+    }
     citationStyle.addEventListener("change", () => {
         Zotero.Prefs.set("extensions.zitatlotse.citationStyle", citationStyle.value, true);
         report(ui("Zitierstil gespeichert: ", "Citation style saved: ") + citationStyle.selectedOptions[0].textContent + ".");
@@ -3340,23 +4884,31 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         finally { test.disabled = false; settingsProgress.stop(); }
     });
     health.addEventListener("click", async () => {
+        const requestedState = runtimeState;
         serviceState.textContent = ui("Lokaler Suchdienst wird geprüft …", "Checking local search service…");
         serviceProgress.start();
         try {
             let healthResult = await getServiceJSON("/health");
+            if (runtimeState !== requestedState) return;
             serviceState.textContent = healthResult.models_cached === false
                 ? ui("Lokaler Suchdienst läuft. Die Modelle werden bei der ersten Verarbeitung heruntergeladen; dafür ist Internet nötig.",
                     "Local service is running. Models will download during first processing; internet is required.")
                 : ui("Lokaler Suchdienst und Modelle sind bereit.", "Local search service and models are ready.");
             serviceState.style.background = "var(--zqs-success-bg)";
         } catch (error) {
-            serviceState.textContent = runtimeMessage({phase:"failed", error:error.message});
-            serviceState.style.background = "var(--zqs-warning-bg)";
-        } finally { serviceProgress.stop(); }
+            if (runtimeState !== requestedState) return;
+            if (error.code === "local_service_unavailable") {
+                serviceState.textContent = runtimeMessage({phase:runtimeState.phase === "sleeping" ? "sleeping" : "idle"});
+                serviceState.style.background = "var(--zqs-inset)";
+            } else {
+                serviceState.textContent = runtimeMessage({phase:"failed", error:error.message});
+                serviceState.style.background = "var(--zqs-warning-bg)";
+            }
+        } finally { if (runtimeState === requestedState) serviceProgress.stop(); }
     });
     single.addEventListener("click", async () => {
         updateSelectedItem();
-        let item = Zotero.getActiveZoteroPane()?.getSelectedItems()?.[0];
+        let item = win.ZoteroPane?.getSelectedItems?.()?.[0];
         if (!item) { report(ui("Bitte zuerst einen Eintrag auswählen.", "Select an item first.")); return; }
         if (item.libraryID !== currentLibraryID) {
             report(ui("Der ausgewählte Eintrag gehört zu einer anderen Bibliothek. Bitte oben die passende Bibliothek wählen.",
@@ -3401,7 +4953,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         openingQuotes.add(key);
         report(ui("PDF wird geöffnet …", "Opening PDF…"));
         try {
-            await openQuoteInPDF(hit, closePanel);
+            await openQuoteInPDF(hit, closePanel, undefined, win);
         }
         catch (error) {
             Zotero.logError?.(error);
@@ -3611,6 +5163,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         if (state?.pending && Zotero.Prefs.get(SEARCH_TIME_PREF, true) !== false)
             searchTimingTimer = win.setTimeout(() => renderSearchTiming(state), 250);
     };
+    let pendingCelebration;
     const refreshSearchProgress = () => {
         let mode = chatPanel.style.display !== "none" ? "chat"
             : searchPanel.style.display !== "none" ? "direct" : null;
@@ -3626,8 +5179,18 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         }
         searchVisual.style.display = busy ? "block" : "none";
         completionMascot.style.display = finished ? "grid" : "none";
+        const shouldJump = finished && pendingCelebration === state && state.hits.length > 0;
+        pendingCelebration = state?.pending ? state : null;
+        if (!finished) {
+            completionJump.stop();
+            completionWave.hidden = false;
+        }
         placeCompletionMascot();
-        if (reviewing && state.reviewBatches?.total > 0)
+        if (shouldJump) completionWave.hidden = completionJump.start();
+        if (reviewing && state.reviewBatches?.total > 0 && ["screening", "confirming"].includes(state.reviewPhase)) {
+            let {completed, total} = state.reviewBatches;
+            searchProgress.update(completed + (state.reviewPhase === "confirming" ? total : 0), 2 * total, false);
+        } else if (reviewing && state.reviewBatches?.total > 0)
             searchProgress.update(state.reviewBatches.completed, state.reviewBatches.total, false);
         else if (reviewing) searchProgress.update(state.reviewDone, state.reviewTotal);
         else if (busy) searchProgress.start();
@@ -3842,6 +5405,8 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     const renderSearchStatus = (mode, state) => {
         let isChat = mode === "chat";
         if (isChat) {
+            preview.style.display = state.pending && state.preview ? "block" : "none";
+            preview.textContent = state.pending && state.preview ? ui("Vorschau · ", "Preview · ") + state.preview : "";
             chatPlan.style.display = activeAIProvider === "chatgpt" || state.planLimit ? "flex" : "none";
             chatPlanText.textContent = state.planLimit ? ui("ChatGPT-Nutzungslimit erreicht", "ChatGPT usage limit reached")
                 : ui("ChatGPT-Abo wird verwendet", "Using ChatGPT plan");
@@ -3977,7 +5542,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     const loadNonEmptyResults = async (payload, libraryID, mode, state) => {
         let previousScored = -1;
         while (isCurrentSearchSession(libraryID, mode, state)) {
-            let data = await request("/search", payload);
+            let data = await request("/search", {...payload,defer_positions:true});
             if (!isCurrentSearchSession(libraryID, mode, state)) return null;
             if (!payload.search_id && data.rag_timing) state.ragTiming = data.rag_timing;
             if (data.results?.length || !data.has_more || data.retrieval_complete !== false) return data;
@@ -4031,7 +5596,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             state.status = ui("Seite ", "Page ") + number;
         } catch (error) {
             if (isCurrentSearchSession(libraryAtStart, mode, state)) {
-                if (/abgelaufen|expired/i.test(error.message)) {
+                if (error.code === "search_expired" || /abgelaufen|expired/i.test(error.message)) {
                     state.status = ui("Die Suche ist abgelaufen. Bitte erneut suchen.",
                         "The search expired. Run it again.");
                 } else state.status = ui("Weitere Treffer konnten nicht geladen werden: ",
@@ -4045,15 +5610,15 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     const runChat = () => {
         let libraryAtStart = currentLibraryID;
         let search = submitLibraryQuestion(libraryAtStart, chatInput.value, {
-            searchLanguage:activeSearchLanguage,
+            searchLanguage:searchLanguageChoice.disabled ? undefined : activeSearchLanguage,
             onComplete:() => {
-                let scrollUnchanged = panel.scrollTop === panelScrollAtStart && chatHistory.scrollTop === historyScrollAtStart;
+                let scrollUnchanged = main.scrollTop === mainScrollAtStart && chatHistory.scrollTop === historyScrollAtStart;
                 notifySearchSession(libraryAtStart, "chat");
                 if (scrollUnchanged && libraryAtStart === currentLibraryID && chatPanel.style.display !== "none" && !overlay.zitatlotseClosing)
                     chatResults.scrollIntoView?.({block:"nearest",behavior:"smooth"});
             },
         });
-        let panelScrollAtStart = panel.scrollTop;
+        let mainScrollAtStart = main.scrollTop;
         let historyScrollAtStart = chatHistory.scrollTop;
         return search;
     };
@@ -4069,6 +5634,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         if (state.pending || state.loadingMore) return;
         state.draft = query.value;
         beginSearch(state);
+        let completed = false;
         state.searchLanguage = activeSearchLanguage;
         clearDocumentOverview(state);
         state.hits = null;
@@ -4079,6 +5645,12 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         state.status = ui("Durchsuche Bibliothek …", "Searching library…");
         notifySearchSession(libraryAtStart, "direct");
         try {
+            await startSearchService();
+            if (!isCurrentSearchSession(libraryAtStart, "direct", state)) return;
+            if (searchLanguageChoice.disabled) {
+                await loadSearchSettings();
+                state.searchLanguage = activeSearchLanguage;
+            }
             state.scope = await collectionSearchScope(libraryAtStart, libraryCollections.get(libraryAtStart) || 0);
             if (!isCurrentSearchSession(libraryAtStart, "direct", state)) return;
             let data = await loadNonEmptyResults({library_id:libraryAtStart,...state.scope,query:question,limit:20,
@@ -4091,6 +5663,7 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
             state.status = Number.isInteger(data.total_results)
                 ? data.total_results + ui(" Fundstellen in dieser Bibliothek gefunden.", " passages found in this library.")
                 : data.results.length + ui(" Fundstellen aus dieser Bibliothek angezeigt.", " passages shown from this library.");
+            completed = true;
             loadDocumentOverview(libraryAtStart, "direct", state, question);
         } catch (error) {
             if (isCurrentSearchSession(libraryAtStart, "direct", state))
@@ -4098,7 +5671,10 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
         } finally {
             state.searchFinishedAt = searchClock();
             state.pending = false;
-            if (isCurrentSearchSession(libraryAtStart, "direct", state)) notifySearchSession(libraryAtStart, "direct");
+            if (isCurrentSearchSession(libraryAtStart, "direct", state)) {
+                saveSearchStatistics(libraryAtStart, "direct", state, completed);
+                notifySearchSession(libraryAtStart, "direct");
+            }
         }
     };
     search.addEventListener("click", runSearch);
@@ -4109,6 +5685,81 @@ function openSearchWindow(libraryID = selectedLibraryID() || Zotero.Libraries.us
     health.click();
     loadSearchSettings();
     animateSearchWindow(overlay, shell, launchRect);
+}
+
+function bindAssistantPosition(win, root, launch) {
+    let draggable = false;
+    let drag;
+    const place = (right, bottom) => {
+        root.style.setProperty("--zqs-custom-right", right + "px");
+        root.style.setProperty("--zqs-custom-bottom", bottom + "px");
+    };
+    try {
+        const saved = JSON.parse(Zotero.Prefs.get(ASSISTANT_POSITION_PREF, true) || "null");
+        if (Number.isFinite(saved?.right) && Number.isFinite(saved?.bottom)) place(saved.right, saved.bottom);
+    } catch (error) {
+        Zotero.logError?.(error);
+    }
+    const layout = () => {
+        const bounds = root.getBoundingClientRect?.();
+        if (!bounds?.height || root.hidden) return;
+        const feedbackSpace = parseFloat(win.getComputedStyle?.(root)?.getPropertyValue?.("--zqs-feedback-space")) || 0;
+        const roomBelow = win.innerHeight - (bounds.top + bounds.height) - feedbackSpace;
+        root.setAttribute("data-zqs-popups-below", String(roomBelow > bounds.top));
+    };
+    const endDrag = event => {
+        if (!drag || (event && event.pointerId !== drag.pointerID)) return;
+        const {pointerID, moved} = drag;
+        drag = null;
+        root.removeAttribute("data-zqs-dragging");
+        if (launch.hasPointerCapture?.(pointerID)) launch.releasePointerCapture(pointerID);
+        if (!moved) return;
+        const bounds = root.getBoundingClientRect();
+        if (!bounds.width || !bounds.height) return;
+        const right = Math.round(win.innerWidth - bounds.left - bounds.width);
+        const bottom = Math.round(win.innerHeight - bounds.top - bounds.height);
+        place(right, bottom);
+        Zotero.Prefs.set(ASSISTANT_POSITION_PREF, JSON.stringify({right, bottom}), true);
+        layout();
+    };
+    launch.addEventListener("pointerdown", event => {
+        if (!draggable || event.button !== 2) return;
+        const bounds = root.getBoundingClientRect();
+        event.preventDefault();
+        event.stopPropagation();
+        drag = {pointerID:event.pointerId, x:event.clientX, y:event.clientY,
+            right:win.innerWidth - bounds.left - bounds.width, bottom:win.innerHeight - bounds.top - bounds.height,
+            moved:false};
+        launch.setPointerCapture(event.pointerId);
+        root.setAttribute("data-zqs-dragging", "true");
+    });
+    launch.addEventListener("pointermove", event => {
+        if (!drag || event.pointerId !== drag.pointerID) return;
+        if (!(event.buttons & 2)) { endDrag(event); return; }
+        if (event.clientX === drag.x && event.clientY === drag.y && !drag.moved) return;
+        drag.moved = true;
+        place(drag.right + drag.x - event.clientX, drag.bottom + drag.y - event.clientY);
+        layout();
+    });
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) launch.addEventListener(type, endDrag);
+    launch.addEventListener("contextmenu", event => {
+        if (!draggable) return;
+        event.preventDefault();
+        event.stopPropagation();
+    });
+    win.addEventListener?.("resize", layout);
+    return {
+        layout,
+        endDrag,
+        updatePreference() {
+            draggable = Zotero.Prefs.get(ASSISTANT_MOVE_PREF, true) === true;
+            if (!draggable) endDrag();
+        },
+        destroy() {
+            endDrag();
+            win.removeEventListener?.("resize", layout);
+        },
+    };
 }
 
 function createFloatingAssistant(win) {
@@ -4123,9 +5774,10 @@ function createFloatingAssistant(win) {
     root.id = "zqs-floating-assistant";
     let launch = add(root, "button", undefined, "zqs-assistant-launch");
     launch.type = "button";
+    const position = bindAssistantPosition(win, root, launch);
     launch.title = ui(
-        "Mit Zitatlotse chatten. Doppelklick öffnet die vollständige Suche.",
-        "Chat with Zitatlotse. Double-click to open the full search.");
+        "Ein Klick öffnet die Schnellsuche, zwei die vollständige Suche. Drei Klicks öffnen das Menü zum Beenden des Suchdienstes.",
+        "Click once for quick search, twice for full search or three times to stop the search service.");
     launch.setAttribute("aria-label", launch.title);
     launch.setAttribute("aria-expanded", "false");
     const focusLaunch = () => {
@@ -4134,9 +5786,11 @@ function createFloatingAssistant(win) {
     };
     launch.addEventListener("blur", () => launch.classList.remove("zqs-assistant-restored-focus"));
     addMascotImage(launch, "meadow", "search-meadow.webp");
-    let idleMascot = addWavingMascot(launch);
+    let idleMascot = addIdleMascot(launch);
+    add(launch, "span", "Zzz", "zqs-mascot-sleep-mark").setAttribute("aria-hidden", "true");
     const showSearchMascot = addSearchMascots(launch);
     showSearchMascot();
+    const completionJump = addSearchCelebration(launch, () => render());
     let mini = add(root, "form", undefined, "zqs-mini-chat");
     mini.hidden = true;
     mini.setAttribute("aria-label", ui("Schnelle Suche", "Quick search"));
@@ -4144,11 +5798,25 @@ function createFloatingAssistant(win) {
     input.type = "text";
     input.placeholder = ui("Deine Frage …", "Your question…");
     input.setAttribute("aria-label", ui("Frage an die Bibliothek", "Question for the library"));
-    let status = add(root, "p", "", "zqs-mini-status");
+    let stopDialog = add(root, "div", undefined, "zqs-mini-stop");
+    stopDialog.hidden = true;
+    stopDialog.setAttribute("role", "dialog");
+    stopDialog.setAttribute("aria-label", ui("Suchdienst beenden", "Stop search service"));
+    add(stopDialog, "p", ui("Suchdienst beenden? Laufende Suchen werden unterbrochen.",
+        "Stop the search service? This interrupts any running searches."));
+    let actions = add(stopDialog, "div", undefined, "zqs-mini-stop-actions");
+    let cancelStop = add(actions, "button", ui("Abbrechen", "Cancel"));
+    let confirmStop = add(actions, "button", ui("Suchdienst beenden", "Stop search service"), "zqs-mini-stop-confirm");
+    cancelStop.type = confirmStop.type = "button";
+    let feedback = add(root, "div", undefined, "zqs-mini-feedback");
+    feedback.tabIndex = 0;
+    feedback.setAttribute("role", "region");
+    feedback.setAttribute("aria-label", ui("Suchstatus und Zeiten", "Search status and timing"));
+    let status = add(feedback, "p", "", "zqs-mini-status");
     status.id = "zqs-floating-assistant-status";
     status.setAttribute("role", "status");
     input.setAttribute("aria-describedby", status.id);
-    let activeTiming = add(root, "p", "", "zqs-mini-status");
+    let activeTiming = add(feedback, "p", "", "zqs-mini-status");
     let reply = add(root, "div", undefined, "zqs-mini-reply");
     reply.hidden = true;
     let replyText = add(reply, "div", "", "zqs-mini-reply-text");
@@ -4175,23 +5843,36 @@ function createFloatingAssistant(win) {
         if (mini.hidden) focusLaunch();
         else input.focus();
     });
-    const activeLibrary = () => selectedLibraryID(win.ZoteroPane) || Zotero.Libraries.userLibraryID;
+    const activeLibrary = () => libraryForWindow(win);
     let libraryID;
     let clickTimer;
     let jumpAttempt = 0;
     let quickStatus = "";
+    let pendingCelebration;
+    let enabled = true;
     const hideInput = () => {
         mini.hidden = true;
         launch.setAttribute("aria-expanded", "false");
     };
     const resetInteraction = () => {
+        position.endDrag();
         win.clearTimeout(clickTimer);
+        stopDialog.hidden = true;
         jumpAttempt++;
         quickStatus = "";
+        pendingCelebration = null;
+        completionJump.stop();
         hideInput();
     };
     const render = () => {
-        if (root.hidden) return;
+        root.hidden = !enabled || Boolean(doc.getElementById("zqs-overlay"));
+        if (root.hidden) {
+            pendingCelebration = null;
+            completionJump.stop();
+            idleMascot.hidden = true;
+            showSearchMascot();
+            return;
+        }
         let id = activeLibrary();
         if (id !== libraryID) {
             resetInteraction();
@@ -4199,16 +5880,22 @@ function createFloatingAssistant(win) {
         }
         let state = getSearchSession(id, "chat");
         let busy = state.pending || state.loadingMore;
+        let sleeping = runtimeState.phase === "sleeping";
+        launch.setAttribute("data-zqs-sleeping", String(sleeping));
         input.readOnly = busy;
-        idleMascot.hidden = busy;
-        showSearchMascot(busy ? state.mascot : null);
+        const shouldJump = !sleeping && !busy && pendingCelebration === state && state.hits?.length > 0;
+        pendingCelebration = state.pending ? state : null;
+        if (sleeping || busy) completionJump.stop();
+        if (shouldJump) completionJump.start();
+        idleMascot.hidden = (busy && !sleeping) || completionJump.active;
+        showSearchMascot(busy && !sleeping ? state.mascot : null);
         if (input.value !== state.draft) input.value = state.draft;
         let lastActivity = state.activity.at(-1);
-        let message = quickStatus || (state.pending
+        let message = sleeping ? ui("Suchdienst beendet", "Search service stopped") : quickStatus || (state.pending
             ? (lastActivity && activityLabel(lastActivity)) || state.status
             : "");
         if (status.textContent !== message) status.textContent = message;
-        let answer = !state.pending && state.hits !== null ? state.messages.at(-1) : null;
+        let answer = !sleeping && !state.pending && state.hits !== null && stopDialog.hidden ? state.messages.at(-1) : null;
         showReply(answer?.role === "assistant" && answer.content.trim() && !dismissedReplies.has(answer) ? answer : null);
         let timing = searchTimingLabel(state);
         activeTiming.textContent = state.pending ? timing : "";
@@ -4219,6 +5906,7 @@ function createFloatingAssistant(win) {
     };
     const toggle = () => {
         if (root.hidden || doc.getElementById("zqs-overlay")) return;
+        stopDialog.hidden = true;
         render();
         if (!mini.hidden) { hideInput(); return; }
         mini.hidden = false;
@@ -4227,15 +5915,46 @@ function createFloatingAssistant(win) {
     };
     const openFull = () => {
         win.clearTimeout(clickTimer);
-        openSearchWindow(activeLibrary(), "chat", launch);
+        openSearchWindow(activeLibrary(), "chat", launch, win);
     };
     launch.addEventListener("click", event => {
+        if (event.button > 0) return;
         if (event.detail === 0) { toggle(); return; }
-        if (event.detail > 1) return;
         win.clearTimeout(clickTimer);
-        clickTimer = win.setTimeout(toggle, 350);
+        if (event.detail === 3) {
+            if (runtimeState.phase === "sleeping" || serviceStopPromise) return;
+            hideInput();
+            stopDialog.hidden = false;
+            render();
+            cancelStop.focus();
+            return;
+        }
+        if (event.detail < 3) clickTimer = win.setTimeout(event.detail === 2 ? openFull : toggle, 350);
     });
-    launch.addEventListener("dblclick", openFull);
+    cancelStop.addEventListener("click", () => {
+        stopDialog.hidden = true;
+        focusLaunch();
+        render();
+    });
+    stopDialog.addEventListener("keydown", event => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        cancelStop.click();
+    });
+    confirmStop.addEventListener("click", async () => {
+        stopDialog.hidden = true;
+        jumpAttempt++;
+        quickStatus = ui("Suchdienst wird beendet …", "Stopping the search service…");
+        focusLaunch();
+        render();
+        try { await stopLocalService(); }
+        catch (error) { quickStatus = error.message; }
+        finally {
+            if (runtimeState.phase === "sleeping") quickStatus = "";
+            render();
+        }
+    });
     mini.addEventListener("keydown", event => {
         if (event.key !== "Escape") return;
         event.preventDefault();
@@ -4277,7 +5996,7 @@ function createFloatingAssistant(win) {
                 if (attempt !== jumpAttempt) return;
                 quickStatus = "";
                 render();
-            }, canJump);
+            }, canJump, win);
         } catch (error) {
             if (!canJump()) return;
             quickStatus = error.message;
@@ -4285,25 +6004,33 @@ function createFloatingAssistant(win) {
         }
     });
     searchSessionListeners.add(refresh);
+    runtimeListeners.add(render);
     return {
         root,
         onMenuOpened() {
             resetInteraction();
             render();
         },
-        onMenuClosed: render,
+        onMenuClosed() {
+            render();
+            position.layout();
+        },
         updateLibrary() {
             if (libraryID !== activeLibrary()) render();
         },
         destroy() {
             resetInteraction();
+            position.destroy();
             searchSessionListeners.delete(refresh);
+            runtimeListeners.delete(render);
             root.remove();
         },
-        updateVisibility() {
-            root.hidden = Zotero.Prefs.get(ASSISTANT_VISIBILITY_PREF, true) === false;
-            if (root.hidden) resetInteraction();
-            else render();
+        updatePreferences() {
+            position.updatePreference();
+            enabled = Zotero.Prefs.get(ASSISTANT_VISIBILITY_PREF, true) !== false;
+            if (!enabled) resetInteraction();
+            render();
+            position.layout();
         },
     };
 }
@@ -4350,7 +6077,7 @@ function renderSection({ body, item }) {
         } finally { single.disabled = false; paneProgress.stop(); }
     });
     scan.addEventListener("click", async () => {
-        let libraryID = selectedLibraryID();
+        let libraryID = item?.libraryID ?? selectedLibraryID(doc.defaultView?.ZoteroPane ?? null);
         if (!libraryID) { status.textContent = ui("Bitte eine Bibliothek auswählen.", "Select a library."); return; }
         scan.disabled = true;
         paneProgress.start();
@@ -4375,16 +6102,14 @@ function renderSection({ body, item }) {
     }
 }
 
-function startup({ rootURI }) {
+function startup({ rootURI }, reason) {
     pluginRoot = rootURI;
     serviceStopping = false;
+    // Both a fresh install and an in-place update call startup in an open Zotero.
+    const reasons = [globalThis.APP_STARTUP, globalThis.ADDON_ENABLE, globalThis.ADDON_INSTALL,
+        globalThis.ADDON_UPGRADE, globalThis.ADDON_DOWNGRADE];
+    if (Zotero.isWin && Number.isInteger(reason) && reasons.includes(reason)) autoStartSearchService();
     registerProcessingColumn().catch(error => Zotero.logError(error));
-    ensureLocalService().catch(error => Zotero.logError(error));
-    // Recover after a full supervisor loss while Zotero remains open.
-    serviceHeartbeat = setInterval(() => {
-        if (!serviceStopping && runtimeState.phase !== "failed") ensureLocalService().catch(error => Zotero.logError(error));
-        refreshProcessingColumn();
-    }, 30000);
     for (let win of Zotero.getMainWindows()) onMainWindowLoad({ window: win });
     registeredSection = Zotero.ItemPaneManager.registerSection({
         paneID: "quote-search-section",
@@ -4406,24 +6131,22 @@ function startup({ rootURI }) {
         onRender: renderSection,
         onToggle: renderSection,
     });
-    observerID = Zotero.Notifier.registerObserver({
-        notify: async (event, type, ids) => {
-            if (type !== "item" || !["add", "modify"].includes(event)) return;
-            for (let id of ids) {
-                try {
-                    let changed = Zotero.Items.get(id);
-                    let parent = changed?.isAttachment() && changed.parentID
-                        ? Zotero.Items.get(changed.parentID) : changed;
-                    await indexItem(parent);
-                } catch (error) { Zotero.logError(error); }
-            }
-        },
-    }, ["item"], PLUGIN_ID);
 }
 
-function shutdown() {
+function shutdown(_data, reason) {
     serviceStopping = true;
-    if (serviceHeartbeat) clearInterval(serviceHeartbeat);
+    runtimeSetupDeferred = false;
+    const appExit = typeof APP_SHUTDOWN !== "undefined" && reason === APP_SHUTDOWN;
+    // On app exit the supervisor observes Zotero's process handle and stops
+    // its worker, including a forced stop if the worker does not answer.
+    const processes = [serviceSetupProcess, appExit ? null : serviceProcess];
+    serviceSetupProcess = undefined;
+    serviceProcess = undefined;
+    for (const process of processes) {
+        try {
+            if (process?.isRunning) process.kill();
+        } catch (error) { Zotero.logError(error); }
+    }
     if (processingRefreshTimer) clearTimeout(processingRefreshTimer);
     if (processingFetchTimer) clearTimeout(processingFetchTimer);
     processingRefreshTimer = processingFetchTimer = null;
@@ -4439,7 +6162,6 @@ function shutdown() {
     searchSessions.clear();
     searchSessionListeners.clear();
     for (let win of floatingAssistants.keys()) destroyFloatingAssistant(win);
-    if (observerID) Zotero.Notifier.unregisterObserver(observerID);
     if (registeredSection) Zotero.ItemPaneManager.unregisterSection(registeredSection);
     for (let win of Zotero.getMainWindows()) onMainWindowUnload({ window: win });
 }
@@ -4462,7 +6184,19 @@ function syncSidenavSearchButtons(win) {
         let style = win.getComputedStyle?.(node);
         return style?.display !== "none" && style?.visibility !== "hidden";
     };
-    let host = sidenavs.find(visible);
+    // Zotero 11 retains multiple library views in each window. Prefer the
+    // active view's sidenav, or the reader's separate context pane.
+    let host;
+    const libraryTab = win.Zotero_Tabs?.selectedIsLibrary;
+    if (typeof libraryTab === "boolean" && (win.ZoteroPane?.libraryView !== undefined || !libraryTab)) {
+        const preferred = libraryTab
+            ? win.ZoteroPane?.libraryView?.getElement?.("zotero-view-item-sidenav")
+            : doc.getElementById?.("zotero-context-pane-sidenav");
+        if (preferred && !sidenavs.includes(preferred)) sidenavs.push(preferred);
+        if (visible(preferred)) host = preferred;
+    } else {
+        host = sidenavs.find(visible);
+    }
     for (let sidenav of sidenavs) {
         // Keep the processing section, but remove its larger navigation icon from the UI.
         let nativeButtons = [...(sidenav.querySelectorAll?.('.btn[data-pane]') || []),
@@ -4489,9 +6223,8 @@ function syncSidenavSearchButtons(win) {
                 if (event.button !== 0) return;
                 event.preventDefault();
                 event.stopPropagation();
-                if (Date.now() - lastPanelCloseAt < 300) return;
                 animateOpenButton(quick);
-                openSearchWindow(selectedLibraryID() || Zotero.Libraries.userLibraryID, "chat", quick);
+                openSearchWindow(libraryForWindow(win), "chat", quick, win);
             });
             let locate = sidenav.querySelector('.btn[data-action="locate"]')?.parentElement;
             sidenav.insertBefore(quick, locate || sidenav.querySelector("popupset") || null);
@@ -4505,6 +6238,10 @@ function syncSidenavSearchButtons(win) {
 }
 
 function onMainWindowLoad({ window }) {
+    if (runtimeSetupDeferred) {
+        runtimeSetupDeferred = false;
+        setTimeout(autoStartSearchService, 0);
+    }
     window.MozXULElement.insertFTLIfNeeded("zitatfinder.ftl");
     let doc = window.document;
     ensureWindowStyles(doc);
@@ -4512,7 +6249,7 @@ function onMainWindowLoad({ window }) {
         let assistant = createFloatingAssistant(window);
         floatingAssistants.set(window, assistant);
         doc.documentElement.append(assistant.root);
-        assistant.updateVisibility();
+        assistant.updatePreferences();
     }
     let syncQueued = false;
     let scheduleSync = () => {
@@ -4520,15 +6257,22 @@ function onMainWindowLoad({ window }) {
         syncQueued = true;
         setTimeout(() => {
             syncQueued = false;
+            if (window.closed || window.ZitatlotseScheduleSidenavSync !== scheduleSync) return;
             syncSidenavSearchButtons(window);
             floatingAssistants.get(window)?.updateLibrary();
         }, 50);
     };
+    window.ZitatlotseScheduleSidenavSync = scheduleSync;
     scheduleSync();
+    window.ZitatlotseSidenavObserver?.disconnect();
     if (window.MutationObserver && doc.documentElement) {
-        window.ZitatlotseSidenavObserver = new window.MutationObserver(scheduleSync);
+        window.ZitatlotseSidenavObserver = new window.MutationObserver(records => {
+            if (records.some(({target}) => !target.closest?.("#zqs-overlay,#zqs-floating-assistant,#zqs-notice-overlay")))
+                scheduleSync();
+        });
         window.ZitatlotseSidenavObserver.observe(doc.documentElement, {
-            childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "style", "disabled", "aria-selected"],
+            childList: true, subtree: true, attributes: true,
+            attributeFilter: ["hidden", "style", "disabled", "aria-selected", "selected", "collapsed", "selectedIndex", "selectedindex"],
         });
     }
     let tools = doc.getElementById("toolsMenu");
@@ -4545,11 +6289,30 @@ function onMainWindowLoad({ window }) {
         [ui("Einstellungen …", "Settings…"), "preferences"]]) {
         let entry = doc.createElementNS(XUL, "menuitem");
         entry.setAttribute("label", label);
-        entry.addEventListener("command", () => openSearchWindow(selectedLibraryID() || Zotero.Libraries.userLibraryID, tab));
+        entry.addEventListener("command", () => openSearchWindow(libraryForWindow(window), tab, null, window));
         popup.appendChild(entry);
     }
+    popup.appendChild(doc.createElementNS(XUL, "menuseparator"));
+    let stopEntry = doc.createElementNS(XUL, "menuitem");
+    stopEntry.id = "zitatlotse-menu-stop-service";
+    stopEntry.setAttribute("label", ui("Suchdienst beenden", "Stop search service"));
+    stopEntry.addEventListener("command", () => confirmStopFromMenu(window));
+    popup.addEventListener("popupshowing", () => {
+        if (serviceStopPromise || runtimeState.phase === "sleeping") stopEntry.setAttribute("disabled", "true");
+        else stopEntry.removeAttribute("disabled");
+    });
+    popup.appendChild(stopEntry);
     menu.appendChild(popup);
     tools.after(menu);
+}
+
+function onLibraryViewLoad({ window }) {
+    window.ZitatlotseScheduleSidenavSync?.();
+}
+
+function onLibraryViewUnload({ window, libraryView }) {
+    for (const button of libraryView.querySelectorAll?.(".zqs-quick-search") || []) button.remove();
+    window.ZitatlotseScheduleSidenavSync?.();
 }
 
 function onMainWindowUnload({ window }) {
@@ -4557,6 +6320,7 @@ function onMainWindowUnload({ window }) {
     window.document.getElementById("zqs-notice-overlay")?.zitatlotseCloseNotice();
     window.ZitatlotseSidenavObserver?.disconnect();
     delete window.ZitatlotseSidenavObserver;
+    delete window.ZitatlotseScheduleSidenavSync;
     for (let button of window.document.querySelectorAll?.(".zqs-quick-search") || []) button.remove();
     let overlay = window.document.getElementById("zqs-overlay");
     if (overlay?.zitatlotseClose) overlay.zitatlotseClose();

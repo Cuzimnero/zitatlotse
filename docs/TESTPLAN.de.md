@@ -168,6 +168,8 @@ Die technischen Namen stehen zusätzlich hier, damit jeder Eintrag des Ergebnisb
 | `test_manual_language_overrides_settings_and_excludes_other_plans` | Die gewählte Sprache gilt für die gesamte Suchanfrage und entfernt anderssprachige Planvarianten. |
 | `test_manual_language_missing_translation_never_searches_original` | Fehlt eine Suchformulierung in der gewählten Sprache, wird kein Suchlauf mit der anderssprachigen Originalfrage gestartet. |
 | `test_agent_rejects_other_query_languages_before_search` | Tool-Aufrufe in einer anderen als der gewählten Suchsprache führen keinen Suchlauf aus. |
+| `test_single_language_tool_only_asks_for_query_and_normalizes_locale` | Bei eindeutiger Suchsprache braucht das Modell nur den Suchtext zu liefern. Gleichwertige Sprachcodes werden vereinheitlicht. |
+| `test_invalid_first_tool_does_not_spend_only_search_step` | Nach einem ungültigen ersten Aufruf steht der erlaubte Suchschritt noch für einen korrigierten Aufruf zur Verfügung. |
 | `test_evidence_manual_language_ignores_other_language_queries` | Die Belegsuche führt nur Suchformulierungen in der gewählten Sprache aus. |
 | `test_overview_only_embeds_used_language_queries` | Die Dokumentübersicht berechnet keine ungenutzte Originalfrage zusätzlich zur Übersetzung. |
 | `test_overview_manual_query_language_applies_across_document_languages` | Eine manuell gewählte Suchsprache gilt auch bei gemischten Dokumentsprachen. |
@@ -199,6 +201,31 @@ Die technischen Namen stehen zusätzlich hier, damit jeder Eintrag des Ergebnisb
 | `test_neutral_only_has_no_percentage_and_no_selected_quotes` | Neutrale Fundstellen benötigen von der KI nur Referenz und Einstufung. Der Originaltext bleibt verfügbar und es entstehen keine Pro-/Kontra-Prozentwerte. |
 | `test_invalid_refs_or_incomplete_review_fail_instead_of_false_balance` | Unvollständige Bewertungen oder fremde Referenzen ergeben einen Fehler statt einer falschen Bilanz. |
 | `test_foreign_library_hits_rejected` | Belegstellen aus einer fremden Bibliothek werden verworfen. |
+| `test_planner_stops_open_questions_before_retrieval_or_review` | Der Planer beendet offene Fragen vor der Bibliothekssuche und Belegprüfung, auch wenn keine Sprachdaten vorliegen. |
+| `test_native_stop_tool_takes_precedence_over_a_search_in_the_same_turn` | Ein nativer Abbruch stoppt die Belegsuche auch dann vor dem ersten Abruf, wenn das Modell gleichzeitig einen Suchaufruf sendet. |
+| `test_provider_isolation_in_both_stages_and_cache` | Beide Stufen verwenden die gewählte Verbindung. Bewertungen bleiben nach Anbieter, ChatGPT-Konto, Modell und lokalem Server getrennt. |
+| `test_chatgpt_large_review_and_parallelism` | 1.627 simulierte Fundstellen werden gesichtet und 247 nachgeprüft. Ein eingestelltes Limit von zwei gleichzeitigen Anfragen wird in beiden Stufen erreicht und eingehalten. |
+| `test_chatgpt_two_stage_uses_plan_stream_for_every_call` | Simulierte ChatGPT-Antworten durchlaufen Planung, Vorprüfung und Detailprüfung mit demselben Konto und Modell. Der Test prüft die Tokenzählung und die Zuordnung der Originalzitate. |
+| `test_chatgpt_evidence_throttle_and_terminal_quota` | Prüft die Wartezeit bei einer temporären Drosselung und den sofortigen Abbruch bei erschöpftem ChatGPT-Kontingent. |
+| `test_provider_evidence_limits_are_saved_independently` | Prüft getrennt gespeicherte Anfragelimits, den Anbieterwechsel, vorhandene Einstellungen und ungültige Werte. |
+| `test_pipeline_all_1573_passages_and_repeat` | 1.573 künstliche Fundstellen werden vollständig erfasst. Zehn vorgegebene Kandidaten gehen an Pro. Die wiederholte Suche ordnet die Bewertungen den neuen Quellennummern zu. |
+| `test_pipeline_overlaps_pages_and_preserves_partial_cache` | Flash beginnt vor dem Abruf der nächsten Seite. Geänderte Aussagen, Sprachen und Kontexttexte lösen neue Bewertungen aus. |
+| `test_pipeline_invalid_partitions_and_failed_review` | Bei fehlenden, doppelten oder ungültigen Referenzen prüft Pro das gesamte betroffene Paket. Eine gescheiterte Nachprüfung hinterlässt keine Teilbilanz im Cache. |
+| `test_pipeline_native_tools_and_scope` | Agentenaufrufe und neu sortierte Quellen liefern korrekte Bewertungen. Fremde Bibliotheken bleiben ausgeschlossen. |
+| `test_pipeline_single_model_and_combined_routing` | Bei deaktivierter Option bleibt die einstufige Prüfung erhalten. Eine gültige kombinierte Suchplanung spart den zweiten Planungsaufruf. |
+| `test_pipeline_stops_queued_requests_on_provider_failure` | Nach einer simulierten Ablehnung des API-Schlüssels werden keine wartenden Pakete mehr gestartet. |
+| `test_detail_batches_balance_and_keep_every_candidate` | Prüft die Verteilung von 65 und 389 Kandidaten, die eingestellte Obergrenze und die Vollständigkeit der Detailprüfung. |
+| `test_compact_detail_neutral_references_are_validated` | Prüft, dass neutrale und gerichtete Bewertungen zusammen alle Quellen genau einmal erfassen, auch nach einem Anfragelimit. |
+| `test_detail_requests_are_staggered` | Die Detailprüfung startet ihre Anfragen zeitversetzt, auch wenn die Gruppenpause auf null gesetzt ist. |
+| `test_screen_size_updates_only_once_per_review` | Simuliert 24 unterschiedlich schnelle Antworten je Suchlauf. Die Paketgröße wird nur einmal angepasst und bleibt bei ChatGPT über der Mindestgröße. |
+| `test_screen_refills_while_agent_waits_and_filters_overlaps` | Die Vorprüfung nutzt freie Plätze während einer Agentenpause und erkennt überlappende Zitate vor dem Versand. |
+| `test_screen_context_roundtrip_and_batch_count` | Prüft bei 1.544 künstlichen Fundstellen, dass der Kontext vollständig rekonstruierbar ist und jedes Zitat genau einmal in die Vorprüfung gelangt. |
+| `test_pipeline_request_modes_and_cache_bounds` | Prüft die DeepSeek-Parameter je Stufe, die Obergrenze und Gültigkeitsdauer des Caches sowie die adaptive Paketgröße. |
+| `test_stream_cited_preview_and_counted_usage` | Nur zitierte Antwortteile mit gültigen Quellen erscheinen in der Vorschau. Die Tokenzählung berücksichtigt den abschließenden Datenblock. |
+| `test_stream_tools_and_abrupt_end` | Setzt fragmentierte Tool-Aufrufe zusammen und verwirft abgebrochene Übertragungen. |
+| `test_encoder_preload_local_once` | Das kleine Standardmodell wird nur einmal parallel aus lokalen Dateien vorgeladen. Andere Modelle bleiben unberührt. |
+| `test_http_deferred_positions_preserve_pagination_and_highlight` | Die verzögerte PDF-Ortung liefert auf allen drei Testseiten beim Öffnen die gleichen Markierungen wie die Vorberechnung. |
+| `test_http_two_stage_job_and_cached_rerun` | Prüft die zweistufige Belegsuche über die lokale HTTP-Schnittstelle mit Test-PDF, Sammlungsfilter, wiederholter Anfrage und simulierter KI. |
 | `test_agent_collects_all_pages_even_when_finish_selects_no_quotes` | Die Belegprüfung lädt sämtliche Agenten-Fundstellen auch dann, wenn der erste Abschluss keine Zitate auswählt. |
 | `test_jobs_are_library_scoped_and_can_cancel_before_next_batch` | Hintergrundjobs sind bibliotheksgebunden und können vor dem nächsten Bewertungsschritt abgebrochen werden. |
 | `test_separate_aspect_queries_collect_all_pages_before_next_search` | Für bis zu zwei Aspektfragen pro Sprache werden alle Seiten vor dem nächsten Suchlauf geladen. Weitere Varianten entfallen. |
@@ -215,6 +242,7 @@ Die technischen Namen stehen zusätzlich hier, damit jeder Eintrag des Ergebnisb
 | Methode | Was wird geprüft? |
 |---|---|
 | `test_http_chat_jobs_deliver_live_activity_before_answer` | Ein echter lokaler Chatjob liefert bereits während des Laufs Ereignisse und schützt seinen Sammlungsbereich. |
+| `test_search_diagnostics_log_stages_without_search_text_or_model_output` | Die lokale Datei enthält die einzelnen Phasen und ihre Auftragskennung. Suchfrage und Modellantwort werden ausgelassen. |
 | `test_rag_mean_counts_only_initial_responses_and_stays_with_its_search` | Die mittlere lokale Antwortzeit zählt erste Suchantworten und bleibt beim jeweiligen Suchjob. Gespeicherte Ergebnisseiten verändern den Durchschnitt nicht. |
 | `test_api_mean_counts_completed_cloud_responses_with_or_without_usage` | Vollständig empfangene Cloud-Antworten zählen auch ohne Tokenangaben. Direkt aufeinanderfolgende Suchjobs, lokale Antworten und HTTP-Fehler verfälschen den Mittelwert nicht. |
 | `test_usage_counts_provider_formats_and_cached_input` | Die Tokenzählung liest die Nutzungsfelder der unterstützten Anbieter und zählt Anthropic-Cache-Eingaben korrekt hinzu. |
@@ -226,7 +254,10 @@ Die technischen Namen stehen zusätzlich hier, damit jeder Eintrag des Ergebnisb
 | `test_fast_never_loads_or_calls_bert_in_any_retrieval_mode` | Direkte, KI- und Belegsuche dürfen im schnellen Modus BERT weder laden noch aufrufen. |
 | `test_thorough_default_and_explicit_mode_still_score_candidates` | Der normale Standardmodus und seine ausdrückliche Auswahl bewerten Kandidaten weiterhin mit BERT. |
 | `test_fast_literal_pagination_preserves_mode_scope_and_pdf_positions` | Wörtliche schnelle Treffer behalten beim Blättern Modus, Suchbereich und PDF-Positionen. |
-| `test_invalid_mode_and_very_weak_fast_candidates` | Ungültige Suchmodi werden abgewiesen; sehr schwache Cosinus-Kandidaten werden im schnellen Modus entfernt. |
+| `test_invalid_mode_and_very_weak_fast_candidates` | Ungültige Suchmodi werden abgewiesen. Sehr schwache Cosinus-Kandidaten ohne ausreichenden Volltexttreffer werden entfernt. |
+| `test_bm25_recovers_scoped_translated_passages_below_cosine_gate` | BM25 holt passende PDF-Stellen unterhalb der Cosinusgrenze zurück und beachtet die ausgewählte Sammlung und Suchsprache. Der normale Modus prüft sie mit BERTScore. |
+| `test_rrf_fast_mode_rewards_agreement_between_bm25_and_cosine` | Ein Treffer, den beide Verfahren finden, kann im schnellen Modus auch mit einem niedrigeren Cosinus zuerst erscheinen. |
+| `test_bm25_index_backfills_then_tracks_chunk_text_and_deletion` | Gespeicherte Chunks werden nachträglich im Volltextindex erfasst. Änderungen und Löschungen bleiben nach einem Neustart synchron. |
 
 ### Einstellungen und Dienststeuerung
 
@@ -246,8 +277,12 @@ Die technischen Namen stehen zusätzlich hier, damit jeder Eintrag des Ergebnisb
 | `test_health_accepts_only_this_service` | Der Starter erkennt ausschließlich die passende Zitatlotse-Health-Antwort. |
 | `test_os_lock_releases_and_stale_file_does_not_block` | Die Betriebssystemsperre wird freigegeben; eine alte Sperrdatei allein blockiert den Start nicht. |
 | `test_duplicate_supervisor_never_spawns_worker` | Ein zweiter Supervisor erzeugt keinen zusätzlichen Worker. |
+| `test_owner_start_waits_for_previous_supervisor_to_release_lock` | Ein Folgeauftrag startet nach Freigabe der Sperre genau einen Worker. |
+| `test_owner_exit_while_waiting_for_lock_abandons_start` | Schließt Zotero während der Wartezeit, wird der Start abgebrochen. |
 | `test_existing_service_is_reused` | Ein bereits laufender passender Dienst wird wiederverwendet. |
-| `test_worker_crash_retries_and_records_new_worker` | Nach einem simulierten Worker-Absturz wird erneut gestartet und die neue Prozess-ID erfasst. |
+| `test_worker_crash_retries_once_then_waits_for_new_search` | Der Supervisor ersetzt einen ausgefallenen Worker einmal und protokolliert einen erneuten Ausfall. |
+| `test_idle_worker_exit_is_not_restarted` | Ein regulär beendeter Worker bleibt aus. |
+| `test_owner_exit_closes_worker_pipe_without_restarting` | Beim Ende des Zotero-Prozesses stoppt der Supervisor den Worker über seine Prozessleitung. |
 
 ### Paket und Installation
 
@@ -296,9 +331,11 @@ Prüft Ressourcenlesen aus der XPI, Einrichtung aus dem Paket, Wiederverwendung 
 
 1. **Einrichtung aus der tatsächlich gebauten Datei:** Das mitgelieferte Setup wird aus der angegebenen XPI entpackt und gestartet. Erwartet: eigener Dienst antwortet mit exakt passender Version.
 2. **Kein extern installiertes Python erforderlich:** PATH enthält nur Windows-Komponenten. Erwartet: Interpreter liegt im isolierten Testverzeichnis und nicht in einer Entwicklungs-venv.
-3. **Fortschritt erreicht bereit:** Erwartet: `phase=ready` und 100 Prozent statt eines endlosen Startbalkens.
+3. **Fortschritt erreicht bereit:** Die nativen Suchbibliotheken werden vor der ersten HTTP-Anfrage im Hauptthread initialisiert. Erwartet: Das Protokoll erfasst diesen Schritt vor `service_ready`. Die Einrichtung meldet 100 Prozent.
 4. **Vollständiger Prozessverlust:** Beide eigenen Testprozesse werden beendet, danach wird das Paketsetup erneut ausgeführt. Erwartet: Dienst erreichbar, richtige Version. Das ist eine Neustart-Annäherung, kein Windows-Boot mit Autostart, Benutzeranmeldung, Antivirus oder Zeitproblemen.
 5. **Daten bleiben erhalten:** Prüfsumme der angelegten Testdatenbank und eine Testnotiz werden vor/nach dem erneuten Start verglichen. Erwartet: unveränderte Daten. Die Testdatenbank ist leer; gefüllte Daten werden zusätzlich im Engine-Neustarttest geprüft.
+6. **Suche nach automatischem Abschalten:** Beide Prozesse beenden sich nach simuliertem Leerlauf. Bei noch kurz gesperrtem Start übernimmt ein neuer Supervisor in derselben Sitzung. Erwartet: Die Suche kann wieder ausgeführt werden.
+7. **Absturz bei offener Suchverbindung:** Der isolierte Worker wird während einer offenen Suchanfrage beendet. Erwartet: Der Supervisor ersetzt den Worker einmal, eine Folgeanfrage gelingt und der manuelle Stopp beendet beide Prozesse.
 
 ## 6. Noch manuell in Zotero zu prüfen
 

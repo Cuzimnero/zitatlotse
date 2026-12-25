@@ -38,6 +38,7 @@ class Node {
         this.parentElement = null;
     }
     append(...nodes) {for (const node of nodes) {node.remove(); node.parentElement = this; this.children.push(node);}}
+    appendChild(node) {this.append(node); return node;}
     replaceChildren(...nodes) {for (const node of [...this.children]) node.remove(); this.append(...nodes);}
     after(...nodes) {
         const parent = this.parentElement;
@@ -53,7 +54,7 @@ class Node {
     }
     click() {return this.fire("click");}
     contains(node) {return this === node || this.children.some(child => child.contains(node));}
-    focus() {this.ownerDocument.activeElement = this;}
+    focus(options) {this.ownerDocument.activeElement = this; this.focusOptions = options;}
     scrollIntoView(options) {this.scrollRequest = options;}
     getBoundingClientRect() {return {left: 100, top: 50, width: 850, height: 700};}
 }
@@ -92,6 +93,7 @@ function setup(libraryIDs = [7, 8]) {
     const savedKeys = new Set();
     let chatGPTConnection = {active:"",accounts:[]};
     const chatJobs = new Map(), chatReplies = [];
+    let serviceOnline = true, serviceStops = 0;
     let savedSettings = {provider:"none", model:"", ollama_model:"", ollama_url:"http://127.0.0.1:11434", agentic_enabled:true, agentic_max_steps:3,
         show_ai_activity:true, search_mode:"thorough", search_language:"auto"};
     const positionRequests = [], readerOpens = [], readerNavigation = [];
@@ -129,6 +131,12 @@ function setup(libraryIDs = [7, 8]) {
             return {_initPromise:Promise.resolve(),navigate:async destination => readerNavigation.push(destination)};
         }},
         HTTP: {request: async (_method, url, options) => {
+            if (!serviceOnline) throw Object.assign(new Error("Connection refused"),{status:0});
+            if (url.endsWith("/service/stop")) {
+                serviceOnline = false;
+                serviceStops++;
+                return {responseText:'{"ok":true}'};
+            }
             if (url.endsWith("/document-relevance")) {
                 let data = JSON.parse(options.body);
                 let documents = data.attachment_keys.map((key,i)=>({library_id:data.library_id,attachment_key:key,
@@ -203,6 +211,7 @@ function setup(libraryIDs = [7, 8]) {
             }
             if (url.endsWith("/chat/status")) {
                 let job = await (chatReplies.length ? chatReplies.shift() : chatJobs.get(JSON.parse(options.body).job_id).ready);
+                if (job instanceof Error) throw job;
                 return {responseText:JSON.stringify(job)};
             }
             if (url.endsWith("/chat/cancel")) return {responseText:'{"state":"cancelled"}'};
@@ -235,6 +244,8 @@ function setup(libraryIDs = [7, 8]) {
     vm.runInContext(fs.readFileSync("plugin/bootstrap.js", "utf8"), context);
     return {doc, context, pending, chatReplies, errors, prefWrites, settingsWrites, embeddingWrites, confirmations, evidenceWrites, evidenceReplies, openedURLs, modelRequests, modelReplies,
         positionRequests, readerOpens, readerNavigation, relevanceRequests, relevanceReplies, embedding,
+        get serviceStops() {return serviceStops;},
+        connectService: () => {serviceOnline = true;},
         holdRelevance: value => {holdRelevance = value;},
         advanceClock: ms => {clock += ms;},
         flushSidebarTimers: () => {
@@ -254,7 +265,7 @@ const hit = (quote, library = 7) => ({library_id: library, quote, title: "Paper"
 const response = (quote, extra = {}) => ({reply: "Antwort mit Beleg [1]", used_ai: true,
     queries: {en: "evidence of overfitting"}, results: [hit(quote)], search_id: "search-1",
     next_offset: 1, has_more: true, ...extra});
-const flush = async () => {for (let i = 0; i < 24; i++) await Promise.resolve();};
+const flush = async () => {for (let i = 0; i < 40; i++) await Promise.resolve();};
 
 function previewHTML(doc) {
     const escape = text => String(text ?? "").replace(/[&<>\"]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c]);
@@ -459,6 +470,47 @@ function previewHTML(doc) {
     await emptyJob;
     assert.equal(emptyApp.pending.length, 0);
     assert.doesNotMatch(emptyApp.node("search-results").textContent, /Recovered quotation/);
+    const expiredSearch = Object.assign(new Error("HTTP 400"),{status:400,xmlhttp:{
+        responseText:JSON.stringify({error:"Suche abgelaufen",error_code:"search_expired"}),
+    }});
+    const interruptedApp = setup();
+    interruptedApp.open(7, "search");
+    interruptedApp.node("search-input").value = "Interrupted direct search";
+    const interruptedRun = interruptedApp.node("search-send").click();
+    await flush();
+    const originalSearch = interruptedApp.pending[0].data;
+    interruptedApp.pending.shift().resolve(response("", {results:[],progressive:true,retrieval_complete:false,
+        scored_chunks:40,candidate_count:120,total_results:null,next_offset:0}));
+    await flush();
+    assert.equal(interruptedApp.pending[0].data.search_id,"search-1");
+    interruptedApp.pending.shift().reject(expiredSearch);
+    await interruptedRun;
+    assert.equal(interruptedApp.pending.length,0,"The interrupted search does not replay itself");
+    const newRun = interruptedApp.node("search-send").click();
+    await flush();
+    assert.deepEqual(interruptedApp.pending[0].data,originalSearch,"The original query is available to send again");
+    interruptedApp.pending.shift().resolve(response("Found after recovery",{has_more:false}));
+    await newRun;
+    assert.match(interruptedApp.node("search-results").textContent,/Found after recovery/);
+
+    interruptedApp.open(7, "chat");
+    interruptedApp.chatReplies.push(expiredSearch);
+    interruptedApp.node("chat-input").value = "Interrupted AI question";
+    await interruptedApp.node("chat-send").click();
+    assert.equal(interruptedApp.node("chat-input").value,"Interrupted AI question");
+    assert.match(interruptedApp.node("chat-history").textContent,/Suchauftrag wurde unterbrochen/);
+    assert.equal(interruptedApp.pending.length,1,"Do not start a second potentially billable AI job");
+    const delayedStatusApp = setup();
+    delayedStatusApp.open(7, "chat");
+    delayedStatusApp.chatReplies.push(new Error("Request timed out after 5000 ms"),
+        new Error("Request timed out after 5000 ms"));
+    delayedStatusApp.node("chat-input").value = "A query with slow status polling";
+    const delayedStatus = delayedStatusApp.node("chat-send").click();
+    await flush();
+    assert.equal(delayedStatusApp.pending.length,1,"Polling timeouts keep the same AI job");
+    delayedStatusApp.pending.shift().resolve(response("Found after delayed status",{has_more:false}));
+    await delayedStatus;
+    assert.match(delayedStatusApp.node("chat-results").textContent,/Found after delayed status/);
     const partialChat = setup();
     partialChat.open();
     partialChat.node("chat-input").value = "Which experiments support this?";
@@ -616,6 +668,7 @@ function previewHTML(doc) {
 
     // Zotero shutdown releases all library sessions; no history is persisted in prefs.
     vm.runInContext("shutdown()", app.context);
+    vm.runInContext("serviceStopping = false", app.context); // Simulate the new startup.
     app.open(8);
     assert.equal(app.node("chat-history").textContent, "");
     assert.equal(app.node("chat-input").value, "");
@@ -677,6 +730,20 @@ function previewHTML(doc) {
     await flush();
     assert.equal(app.node("search-mode").value, "thorough");
     assert.equal(app.node("evidence-batch-size").value, "16");
+    assert.equal(app.node("evidence-deepseek").style.display, "none");
+    for (const locale of ["de-DE","en-US"]) {
+        app.context.Zotero.locale = locale;
+        for (const type of ["screen_batch","screen_started","screen_complete","screen_fallback","detail_started"]) {
+            const label = vm.runInContext('activityLabel({type:"' + type + '",count:5,completed:3,total:7})', app.context);
+            assert.ok(label);
+            assert.doesNotMatch(label, /Flash|\bPro\b|DeepSeek/);
+        }
+    }
+    app.context.Zotero.locale = "de-DE";
+    assert.equal(app.node("evidence-two-stage").checked, true);
+    app.node("evidence-two-stage").checked = false;
+    await app.node("evidence-two-stage").fire("change");
+    assert.deepEqual(app.settingsWrites.at(-1), {evidence_two_stage:false});
     const concurrency = app.node("evidence-deepseek-concurrency");
     assert.equal(concurrency.value, "32");
     const requestGroup = app.node("evidence-deepseek-burst-size");
@@ -710,6 +777,10 @@ function previewHTML(doc) {
     await flush();
     assert.equal(app.node("search-mode").value, "fast", "Mode persists when reopening");
     assert.equal(app.node("evidence-batch-size").value, "160", "The evidence batch size persists when reopening");
+    assert.equal(app.node("evidence-two-stage").checked, false);
+    app.node("evidence-two-stage").checked = true;
+    await app.node("evidence-two-stage").fire("change");
+    assert.deepEqual(app.settingsWrites.at(-1), {evidence_two_stage:true});
     assert.equal(app.node("evidence-deepseek-concurrency").value, "128", "DeepSeek concurrency persists when reopening");
     assert.equal(app.node("evidence-deepseek-burst-size").value, "6");
     assert.equal(app.node("evidence-deepseek-pause").value, "2");
@@ -767,14 +838,27 @@ function previewHTML(doc) {
     app.open(7, "chat");
     app.node("chat-mode").value = "evidence";
     await app.node("chat-mode").fire("change");
+    const overviewsBeforeStop = app.relevanceRequests.length;
+    app.node("chat-input").value = "Was ist Knowledge Distillation?";
+    const stoppedActivity = [{type:"tool_call",tool:"stop_evidence_search"},{type:"complete",reason:"claim_required"}];
+    app.evidenceReplies.push({state:"complete",activity:stoppedActivity,result:response("", {
+        reply:"Bitte formuliere eine prüfbare Aussage.",stop_reason:"claim_required",
+        results:[],has_more:false,total_results:0,activity:stoppedActivity})});
+    await app.node("chat-send").click();
+    assert.match(app.node("chat-history").children.at(-1).textContent, /prüfbare Aussage/);
+    assert.match(app.node("ai-activity-list").textContent, /Belegsuche stoppen/);
+    assert.equal(app.node("evidence-bar"), null);
+    assert.equal(app.relevanceRequests.length, overviewsBeforeStop);
     app.node("chat-input").value = "Das Modell overfittet.";
     const assessed = Array.from({length:11}, (_, i) => ({...hit("Original " + (i + 1)),
         stance:i < 6 ? "pro" : i < 10 ? "contra" : "neutral",recommended:i < 10,point:"Bewertung",reason:"Begründung"}));
-    let updateEvidence, finishEvidence;
+    let updateEvidence, stageOne, stageTwo, finishEvidence;
     const reviewProgress = {state:"running",phase:"reviewing",completed:0,total:11,
         review_batches:{completed:0,total:2}};
     app.evidenceReplies.push({...reviewProgress,activity:[{type:"review_batch",count:10}]},
         new Promise(resolve => {updateEvidence = resolve;}),
+        new Promise(resolve => {stageOne = resolve;}),
+        new Promise(resolve => {stageTwo = resolve;}),
         new Promise(resolve => {finishEvidence = resolve;}));
     const evidenceRun = app.node("chat-send").click();
     await flush();
@@ -790,11 +874,20 @@ function previewHTML(doc) {
     assert.equal(evidenceProgress.children[0].style.width, "50%", "Only the completed package counts, even when it contains most passages");
     assert.match(evidenceProgress.children[0].attributes.class, /zqs-progress-static/);
     assert.match(app.node("search-timing").textContent, /Ø API-Antwortzeit 3,4 s \(1 Anfrage\)/);
+    stageOne({...reviewProgress, phase:"screening",completed:5,review_batches:{completed:1,total:2}});
+    await flush();
+    assert.equal(evidenceProgress.children[0].style.width, "25%");
+    stageTwo({...reviewProgress, phase:"confirming",completed:3,review_batches:{completed:1,total:2}});
+    await flush();
+    assert.equal(evidenceProgress.children[0].style.width, "75%");
     finishEvidence({state:"complete",result:response("", {
+        review_stats:{flash:10,pro:9,cached:1},
         results:assessed,selected_results:assessed.slice(0,10),reviewed:true,total_results:11,has_more:false,
         evidence:{pro:6,contra:4,neutral:1,total:11,found:19,pro_percent:60,contra_percent:40}})});
     await evidenceRun;
     assert.equal(app.evidenceWrites.at(-1).mode, "evidence");
+    assert.equal(app.evidenceWrites.at(-1).defer_positions, true);
+    assert.equal(app.node("review-stats"), null);
     assert.match(app.node("evidence-pro").textContent, /Original 1/);
     assert.match(app.node("evidence-contra").textContent, /Original 10/);
     assert.equal(app.node("evidence-neutral"), null);
@@ -807,6 +900,7 @@ function previewHTML(doc) {
     app.open(7);
     assert.equal(app.node("chat-mode").value, "evidence");
     assert.match(app.node("evidence-balance").textContent, /60%.*40%/s);
+    assert.equal(app.node("review-stats"), null);
     app.node("chat-show-all").checked = true;
     await app.node("chat-show-all").fire("change");
     assert.match(app.node("evidence-neutral").textContent, /Original 11/);
@@ -836,7 +930,23 @@ function previewHTML(doc) {
     assert.deepEqual(savedSubscriptionRows(), ["ChatGPT-Abo (OpenAI)ChatGPT-Kontingent freigegeben"]);
     await subscriptionApp.node("save-connection").click();
     assert.equal(subscriptionApp.settingsWrites.at(-1).provider, "chatgpt");
+    assert.equal(subscriptionApp.node("evidence-deepseek").style.display, "none");
     assert.match(savedSubscriptionRows()[0], /ChatGPT-Abo \(OpenAI\) · Aktiv/);
+    subscriptionApp.open(7, "preferences");
+    await flush();
+    assert.equal(subscriptionApp.node("evidence-deepseek").style.display, "none");
+    assert.equal(subscriptionApp.node("evidence-batch-size").disabled, false);
+    assert.equal(subscriptionApp.node("evidence-chatgpt").style.display, "block");
+    assert.equal(subscriptionApp.node("evidence-two-stage").checked, true);
+    assert.equal(subscriptionApp.node("evidence-openai").style.display, "none");
+    const planRequests = subscriptionApp.node("evidence-chatgpt-concurrency");
+    assert.equal(planRequests.value, "6");
+    planRequests.value = "8";
+    await planRequests.fire("change");
+    assert.deepEqual(subscriptionApp.settingsWrites.at(-1), {evidence_chatgpt_concurrency:8});
+    planRequests.value = "17";
+    await planRequests.fire("change");
+    assert.equal(planRequests.value, "8");
     subscriptionApp.open(7, "chat");
     assert.equal(subscriptionApp.node("chat-plan").style.display, "flex");
     subscriptionApp.chatReplies.push({state:"failed", error:"Usage exceeded", error_code:"subscription_sharing_usage_limit_exceeded"});
@@ -850,6 +960,9 @@ function previewHTML(doc) {
     await subscriptionApp.node("provider").fire("change");
     subscriptionApp.node("api-key").value = "dummy-openai-key";
     await subscriptionApp.node("save-connection").click();
+    assert.equal(subscriptionApp.node("evidence-chatgpt").style.display, "none");
+    assert.equal(subscriptionApp.node("evidence-openai").style.display, "block");
+    assert.equal(subscriptionApp.node("evidence-openai-concurrency").value, "4");
     await subscriptionApp.node("close").click();
     subscriptionApp.open(7, "settings");
     await flush();
@@ -857,6 +970,7 @@ function previewHTML(doc) {
         "OpenAI (API-Schlüssel) · AktivAPI-Schlüssel hinterlegt",
         "ChatGPT-Abo (OpenAI)ChatGPT-Kontingent freigegeben",
     ]);
+    assert.equal(subscriptionApp.node("evidence-chatgpt-concurrency").value, "8");
     subscriptionApp.node("provider").value = "chatgpt";
     await subscriptionApp.node("provider").fire("change");
     await flush();
@@ -886,6 +1000,8 @@ function previewHTML(doc) {
     assert.equal(modelApp.modelRequests.length, requestsBeforeKey + 2);
     await modelApp.node("save-connection").click();
     assert.equal(modelApp.node("api-key").value, "");
+    assert.equal(modelApp.node("evidence-deepseek").style.display, "block");
+    assert.doesNotMatch(modelApp.node("evidence-deepseek").textContent, /Flash|\bPro\b/);
     assert.match(modelApp.node("connection-list").textContent, /DeepSeek.*API-Schlüssel hinterlegt/);
     assert.doesNotMatch(modelApp.node("connection-list").textContent, /dummy-new-key/);
     assert.equal(modelApp.doc.documentElement.attributes["data-zqs-model-access"], "api");
@@ -897,6 +1013,9 @@ function previewHTML(doc) {
     assert.match(modelApp.node("llm-model-info").textContent, /lokal installiertes Modell/);
     modelApp.node("llm-model").value = "saved-local:8b";
     await modelApp.node("save-connection").click();
+    assert.equal(modelApp.node("evidence-ollama").style.display, "block");
+    assert.equal(modelApp.node("evidence-ollama-concurrency").value, "1");
+    assert.equal(modelApp.node("evidence-deepseek").style.display, "none");
     assert.equal(modelApp.doc.documentElement.attributes["data-zqs-model-access"], "local");
     await modelApp.node("close").click();
     modelApp.open(7, "settings");
@@ -974,6 +1093,56 @@ function previewHTML(doc) {
         "Direct search shows word matches regardless of the AI-selection filter");
     assert.match(averageApp.node("panel").textContent, /44 Fundstellen in dieser Bibliothek gefunden/);
     assert.ok(averageApp.node("direct-page-3"), "Every page of direct word matches remains accessible");
+    // Both tabs can be switched while a long form is scrolled and settings are loading.
+    const navigationApp = setup();
+    navigationApp.open(7, "settings");
+    await flush();
+    const navigationWindow = navigationApp.node("overlay");
+    const navigationContent = navigationApp.node("main");
+    const connectionsTab = navigationApp.node("connections-tab");
+    const preferencesTab = navigationApp.node("preferences-tab");
+    const connectionsPanel = navigationApp.node("connections-panel");
+    const preferencesPanel = navigationApp.node("preferences-panel");
+    assert.equal(navigationApp.node("tabs").parentElement, navigationContent.parentElement);
+    assert.equal(navigationContent.style.overflow, "auto");
+    assert.equal(navigationApp.node("panel").style.overflow, "hidden");
+    assert.equal(navigationApp.node("panel").style.height, navigationApp.node("shell").style["max-height"],
+        "Different tab heights must not move the navigation bar");
+    assert.equal(navigationApp.doc.activeElement, connectionsTab, "Opening connections does not jump to the provider field");
+    const loadRequests = [];
+    const http = navigationApp.context.Zotero.HTTP;
+    const realRequest = http.request;
+    http.request = (...args) => args[1].includes("/settings")
+        ? new Promise(resolve => loadRequests.push(() => resolve(realRequest(...args))))
+        : realRequest(...args);
+    await preferencesTab.fire("pointerdown", {button:2, pointerType:"mouse"});
+    await preferencesTab.fire("pointerdown", {button:0, pointerType:"touch"});
+    assert.equal(connectionsPanel.style.display, "block", "Right clicks and touch presses do not switch on pointerdown");
+    for (const [tabButton, activePanel, inactivePanel, mouse] of [
+        [preferencesTab, preferencesPanel, connectionsPanel, true],
+        [connectionsTab, connectionsPanel, preferencesPanel, true],
+        [preferencesTab, preferencesPanel, connectionsPanel, false],
+    ]) {
+        navigationContent.scrollTop = 320;
+        if (mouse) await tabButton.fire("pointerdown", {button:0, pointerType:"mouse"});
+        else await tabButton.click();
+        assert.equal(navigationApp.node("overlay"), navigationWindow);
+        assert.equal(activePanel.style.display, "block");
+        assert.equal(inactivePanel.style.display, "none");
+        assert.equal(tabButton.attributes["aria-pressed"], "true");
+        assert.equal(navigationContent.scrollTop, 0, "A new tab starts at its top");
+        assert.equal(navigationApp.doc.activeElement, tabButton);
+        assert.equal(tabButton.focusOptions.preventScroll, true);
+        if (mouse) {
+            const requestsAfterPress = loadRequests.length;
+            await tabButton.click();
+            assert.equal(loadRequests.length, requestsAfterPress, "A follow-up click must not repeat the tab load");
+        }
+    }
+    assert.ok(loadRequests.length, "Pending settings requests did not block navigation");
+    for (const complete of loadRequests) complete();
+    await flush();
+    assert.equal(preferencesPanel.style.display, "block", "Late responses keep the chosen tab visible");
     // Native selects use detached Firefox/XUL popups. Their click targets may
     // become the document rather than a descendant of the HTML search shell.
     const popupApp = setup();
@@ -1022,26 +1191,124 @@ function previewHTML(doc) {
     popupApp.open();
     await popupApp.doc.fire("keydown", {key:"Escape",target:popupApp.node("chat-input")});
     assert.equal(popupApp.node("overlay"), null, "Escape outside a native control closes the window");
+    // Click the actual sidebar launcher again before the reverse animation finishes.
+    const reopenApp = setup();
+    const sidenav = new Node(reopenApp.doc, "item-pane-sidenav");
+    sidenav.querySelector = selector => sidenav.children.find(child => "." + child.className === selector);
+    sidenav.insertBefore = button => sidenav.append(button);
+    reopenApp.doc.documentElement.append(sidenav);
+    reopenApp.doc.querySelectorAll = selector => selector === "item-pane-sidenav" ? [sidenav] : [];
+    vm.runInContext("syncSidenavSearchButtons(Zotero.getMainWindow())", reopenApp.context);
+    const quickSearch = sidenav.children[0];
+    const clickSidebar = () => quickSearch.fire("click", {button:0});
+    const closeTimers = [];
+    const runImmediately = reopenApp.context.setTimeout;
+    reopenApp.context.setTimeout = (callback, delay) => {
+        if (delay === 490) return closeTimers.push(callback);
+        return runImmediately(callback, delay);
+    };
+    await clickSidebar();
+    const previousOverlay = reopenApp.node("overlay");
+    const previousShell = reopenApp.node("shell");
+    await clickSidebar();
+    assert.equal(reopenApp.node("overlay"), previousOverlay, "The same launcher still reverses the opening animation");
+    assert.equal(previousOverlay.inert, true, "The outgoing window cannot take focus");
+    assert.equal(previousOverlay.style.pointerEvents, "none");
+    assert.equal(previousShell.style.pointerEvents, "none", "The shrinking window cannot cover the sidebar launcher");
+    await clickSidebar();
+    const reopenedOverlay = reopenApp.node("overlay");
+    assert.ok(reopenedOverlay && reopenedOverlay !== previousOverlay, "One click reopens before the animation finishes");
+    assert.equal(reopenedOverlay.zitatlotseClosing, undefined);
+    assert.equal(reopenApp.doc.handlers.keydown.length, 1, "Only the new window receives Escape");
+    closeTimers.shift()();
+    assert.equal(reopenApp.node("overlay"), reopenedOverlay, "The old callback cannot close the new window");
+    await reopenApp.node("close").fire("pointerdown");
+    reopenApp.open(7, "preferences");
+    const menuOverlay = reopenApp.node("overlay");
+    assert.ok(menuOverlay && menuOverlay !== reopenedOverlay, "The menu command can also reopen during closure");
+    closeTimers.shift()();
+    assert.equal(reopenApp.node("overlay"), menuOverlay);
     // The floating robot works without an item pane, and only jumps to a verified PDF position.
     const assistantApp = setup();
     let activeAssistantLibrary = 7;
+    assistantApp.doc.hasFocus = () => false;
     assistantApp.doc.defaultView.MozXULElement = {insertFTLIfNeeded() {}};
     assistantApp.doc.defaultView.ZoteroPane = {getSelectedLibraryIDs:()=>[activeAssistantLibrary]};
     const loadAssistant = () => vm.runInContext('onMainWindowLoad({window:Zotero.getMainWindow()})',assistantApp.context);
+    vm.runInContext('Math.random = () => .15', assistantApp.context);
     loadAssistant();
+    assert.ok(!Object.hasOwn(assistantApp.doc.documentElement.attributes, "data-zqs-animation-paused"),
+        "Zotero reporting focus elsewhere must not freeze the animations");
     const assistantRoot = assistantApp.node("floating-assistant");
     assert.ok(assistantRoot.parentElement === assistantApp.doc.documentElement);
-    const [launch, mini, miniStatus, miniTiming, miniReply] = assistantRoot.children;
-    const [, idleFigure, readingFigure, lensFigure] = launch.children;
+    const [launch, mini, stopDialog, miniFeedback, miniReply] = assistantRoot.children;
+    const [miniStatus, miniTiming] = miniFeedback.children;
+    const [, idleFigure, sleepMark, readingFigure, lensFigure, jumpingFigure] = launch.children;
     const [miniInput] = mini.children;
     const [miniAnswer, miniReplyTiming, dismissAnswer] = miniReply.children;
     assert.deepEqual(mini.children.map(part => part.tag),["input"]);
-    assert.equal(miniStatus.parentElement,assistantRoot);
+    assert.equal(miniFeedback.attributes.class, "zqs-mini-feedback");
+    assert.equal(miniStatus.attributes.role, "status");
     assert.equal(Boolean(idleFigure.hidden),false);
     assert.equal(readingFigure.hidden,true);
     assert.equal(lensFigure.hidden,true);
+    assert.equal(jumpingFigure.hidden,true);
     assert.equal(mini.hidden,true);
     assert.equal(miniReply.hidden,true);
+    const idleShoulder = idleFigure.children.find(part => part.attributes.class === "zqs-mascot-idle-shoulder");
+    const scratchShoulder = idleFigure.children.find(part => part.attributes.class === "zqs-mascot-idle-left-shoulder");
+    const idlePose = () => idleFigure.attributes["data-zqs-idle"];
+    assert.equal(idlePose(), "wave");
+    vm.runInContext('Math.random = () => .36', assistantApp.context);
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-wave-shoulder"});
+    assert.equal(idlePose(), "rest", "An idle gesture is followed by a quiet pause");
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-rest-shoulder"});
+    assert.equal(idlePose(), "phone");
+    assert.equal(idleFigure.style["--zqs-idle-cycle"], "16.12s");
+    assert.equal(idleFigure.attributes["data-zqs-phone-glance"], "true");
+    await idleShoulder.fire("animationend", {target:idleShoulder.children[0],animationName:"zqs-idle-phone-shoulder"});
+    assert.equal(idlePose(), "phone", "A finished child layer must not trigger the next idle gesture");
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-phone-depth"});
+    assert.equal(idlePose(), "phone", "Changing depth must not advance the idle rotation");
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-phone-shoulder"});
+    assert.equal(idlePose(), "rest");
+    vm.runInContext('Math.random = (() => { const choices = [.36,.60,.75]; return () => choices.shift() ?? .60; })()', assistantApp.context);
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-rest-shoulder"});
+    assert.equal(idlePose(), "phone", "The same gesture can recur after a pause");
+    assert.equal(idleFigure.style["--zqs-idle-cycle"], "17.20s");
+    assert.equal(idleFigure.attributes["data-zqs-phone-glance"], "false");
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-phone-shoulder"});
+    vm.runInContext('Math.random = () => .68', assistantApp.context);
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-rest-shoulder"});
+    assert.equal(idlePose(), "trumpet");
+    assistantApp.open(7);
+    assert.equal(assistantRoot.hidden,true,"The menu hides the entire floating robot, including its trumpet");
+    assert.equal(idleFigure.hidden,true);
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-trumpet-shoulder"});
+    assert.equal(idlePose(), "trumpet", "An animation event from before hiding cannot start a background pose");
+    const immediateTimeout = assistantApp.context.setTimeout;
+    let removeClosingOverlay;
+    assistantApp.context.setTimeout = (callback, delay) => {
+        if (delay === 490) removeClosingOverlay = callback;
+        else immediateTimeout(callback, delay);
+    };
+    await assistantApp.node("close").click();
+    assert.equal(assistantApp.node("overlay").zitatlotseClosing,true);
+    assert.equal(assistantRoot.hidden,true,"The floating robot stays hidden during the reverse transition");
+    assistantApp.context.setTimeout = immediateTimeout;
+    removeClosingOverlay();
+    assert.equal(assistantRoot.hidden,false);
+    assert.equal(idleFigure.hidden,false);
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-trumpet-shoulder"});
+    vm.runInContext('Math.random = () => .85', assistantApp.context);
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-rest-shoulder"});
+    assert.equal(idlePose(), "banana");
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-banana-shoulder"});
+    vm.runInContext('Math.random = () => .48', assistantApp.context);
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-rest-shoulder"});
+    assert.equal(idlePose(), "scratch");
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-phone-shoulder"});
+    assert.equal(idlePose(), "scratch", "Only the scratching arm advances the scratch pose");
     await launch.fire("click",{detail:1});
     assert.equal(mini.hidden,true,"The first click waits to distinguish a double-click");
     assistantApp.flushSidebarTimers();
@@ -1063,6 +1330,8 @@ function previewHTML(doc) {
     assert.equal(idleFigure.hidden,true);
     assert.equal(readingFigure.hidden,false,"The floating robot reads while the search runs");
     assert.equal(lensFigure.hidden,true);
+    await scratchShoulder.fire("animationend", {animationName:"zqs-idle-scratch-shoulder"});
+    assert.equal(idlePose(), "scratch", "A pending search suspends the idle rotation");
     assert.equal(miniReply.hidden,true,"The speech bubble appears when the answer is ready");
     assert.equal(assistantApp.pending.length,1);
     assert.equal(assistantApp.pending[0].data.library_id,7);
@@ -1085,7 +1354,16 @@ function previewHTML(doc) {
     await flush();
     assert.equal(assistantApp.readerOpens.length,0,"The mini chat must not open an unmarked page");
     assert.equal(readingFigure.hidden,true);
-    assert.equal(idleFigure.hidden,false,"The robot waves again when the answer comes back");
+    assert.equal(jumpingFigure.hidden,false,"A new result triggers a single jump");
+    assert.equal(idleFigure.hidden,true,"The idle pose waits until the jump lands");
+    await jumpingFigure.fire("animationend", {animationName:"zqs-mascot-celebrate"});
+    assert.equal(jumpingFigure.hidden,true);
+    assert.equal(idleFigure.hidden,false,"The robot resumes its idle animation after landing");
+    await scratchShoulder.fire("animationend", {animationName:"zqs-idle-scratch-shoulder"});
+    assert.equal(idlePose(), "rest", "A completed scratch is followed by a quiet pause");
+    vm.runInContext('Math.random = () => .15', assistantApp.context);
+    await idleShoulder.fire("animationend", {animationName:"zqs-idle-rest-shoulder"});
+    assert.equal(idlePose(), "wave", "A completed scratch returns to the idle rotation");
     assert.equal(miniReply.hidden,false);
     assert.equal(miniAnswer.textContent,"Found a matching passage");
     assert.match(miniReplyTiming.textContent,/Ø RAG-Antwortzeit 124 ms/);
@@ -1122,6 +1400,8 @@ function previewHTML(doc) {
     const [, fullBook, fullLens] = assistantApp.node("search-visual").children[0].children;
     assert.equal(fullLens.hidden,false,"Moving an active search into the full menu keeps the chosen animation");
     assert.equal(fullBook.hidden,true);
+    assert.equal(assistantRoot.hidden,true);
+    assert.equal(lensFigure.hidden,true,"Only the mascot inside the menu can animate during a search");
     await assistantApp.node("close").click();
     assert.equal(mini.hidden,true,"Closing the large menu does not open the mini input");
     assert.equal(lensFigure.hidden,false,"Closing the large menu resumes the same animation without opening the input");
@@ -1141,6 +1421,7 @@ function previewHTML(doc) {
     assert.match(miniAnswer.textContent,/Zwei Fundstellen.*Pro 66\.7%.*Kontra 33\.3%/);
     assert.match(miniAnswer.textContent,/3 von 5 Fundstellen ausgewertet/);
     assistantApp.open(7);
+    assert.equal(idleFigure.hidden,true,"The floating idle animation pauses behind the full window");
     assert.match(assistantApp.node("chat-history").textContent,/Zwei Fundstellen/);
     assert.match(assistantApp.node("chat-results").textContent,/Evidence from the collection/);
     assert.match(assistantApp.node("evidence-balance").textContent,/66\.7%.*33\.3%/s);
@@ -1214,9 +1495,202 @@ function previewHTML(doc) {
     assert.equal(assistantRoot.hidden,true,"The saved setting applies after window setup");
     assistantApp.node("sidebar-assistant-enabled").checked = true;
     await assistantApp.node("sidebar-assistant-enabled").fire("change");
+    assert.equal(assistantRoot.hidden,true,"Enabling the robot in settings waits until the menu closes");
+    await assistantApp.node("close").click();
     assert.equal(assistantRoot.hidden,false);
+    // Right-button dragging is opt-in and saves the position after release.
+    const assistantWindow = assistantApp.doc.defaultView;
+    Object.assign(assistantWindow, {innerWidth:800, innerHeight:600});
+    assistantWindow.getComputedStyle = () => ({opacity:"1", getPropertyValue: () => "56px"});
+    let mascotBounds = {left:594,top:383,width:156,height:161};
+    assistantRoot.getBoundingClientRect = () => mascotBounds;
+    let capturedPointer;
+    launch.setPointerCapture = id => {capturedPointer = id;};
+    launch.hasPointerCapture = id => capturedPointer === id;
+    launch.releasePointerCapture = () => {capturedPointer = undefined;};
+    const rightPress = {button:2, buttons:2, pointerId:12, clientX:670, clientY:445};
+    await launch.fire("pointerdown", rightPress);
+    assert.equal(capturedPointer, undefined, "Right-drag is disabled by default");
+    assistantApp.open(8,"preferences");
+    const moveSetting = assistantApp.node("sidebar-assistant-movable");
+    assert.equal(moveSetting.checked, false);
+    moveSetting.checked = true;
+    await moveSetting.fire("change");
+    assert.deepEqual(assistantApp.prefWrites.at(-1), ["extensions.zitatlotse.moveSidebarAssistant",true,true]);
+    await assistantApp.node("close").click();
+    await launch.fire("pointerdown", {...rightPress, button:0, buttons:1});
+    assert.equal(capturedPointer, undefined, "The primary button remains available for the chat");
+    await launch.fire("pointerdown", rightPress);
+    assert.equal(capturedPointer, 12, "Right-drag captures the pointer");
+    let contextMenuSuppressed = false;
+    await launch.fire("contextmenu", {preventDefault() {contextMenuSuppressed = true;}});
+    assert.equal(contextMenuSuppressed, true);
+    mascotBounds = {left:120,top:90,width:156,height:161};
+    await launch.fire("pointermove", {...rightPress, clientX:196, clientY:152});
+    assert.equal(assistantRoot.style["--zqs-custom-right"], "524px");
+    assert.equal(assistantRoot.style["--zqs-custom-bottom"], "349px");
+    assert.equal(assistantRoot.attributes["data-zqs-popups-below"], "true",
+        "A robot near the top opens its chat into the available space below");
+    await launch.fire("pointerup", {pointerId:12});
+    assert.equal(capturedPointer, undefined);
+    const [positionPref, savedPosition] = assistantApp.prefWrites.at(-1);
+    assert.equal(positionPref, "extensions.zitatlotse.sidebarAssistantPosition");
+    assert.deepEqual(JSON.parse(savedPosition), {right:524,bottom:349});
+    assert.equal(mini.hidden,true,"Dragging leaves the mini chat closed");
+    assistantApp.open(8,"preferences");
+    assistantApp.node("sidebar-assistant-movable").checked = false;
+    await assistantApp.node("sidebar-assistant-movable").fire("change");
+    await assistantApp.node("close").click();
+    await launch.fire("pointerdown", rightPress);
+    assert.equal(capturedPointer, undefined, "Turning the setting off fixes the robot in place");
+    assert.equal(assistantRoot.style["--zqs-custom-right"], "524px");
+    const [, stopActions] = stopDialog.children;
+    const [cancelStop, confirmStop] = stopActions.children;
+    const tripleClick = async () => {
+        await launch.fire("click",{detail:1});
+        await launch.fire("click",{detail:2});
+        await launch.fire("dblclick",{detail:2});
+        await launch.fire("click",{detail:3});
+        assistantApp.flushSidebarTimers();
+    };
+    await tripleClick();
+    assert.equal(stopDialog.hidden,false);
+    assert.equal(assistantApp.node("overlay"),null,"Triple-click does not open the double-click window");
+    assert.equal(assistantApp.serviceStops,0,"The third click only shows confirmation");
+    await cancelStop.click();
+    assert.equal(stopDialog.hidden,true);
+    assert.equal(assistantApp.serviceStops,0);
+    await tripleClick();
+    await confirmStop.click();
+    assert.equal(stopDialog.hidden,true);
+    assert.equal(assistantApp.serviceStops,1);
+    assert.equal(launch.attributes["data-zqs-sleeping"],"true");
+    assert.equal(sleepMark.textContent,"Zzz");
+    assert.equal(assistantApp.node("overlay"),null);
+    await launch.fire("click",{detail:0});
+    assert.equal(launch.attributes["data-zqs-sleeping"],"true","Opening the input leaves the service asleep");
+    assistantApp.connectService();
+    miniInput.value = "Wake with a new question";
+    const wakeRequest = mini.fire("submit");
+    await flush();
+    assert.equal(launch.attributes["data-zqs-sleeping"],"false");
+    assistantApp.pending.shift().resolve(response("",{results:[]}));
+    await wakeRequest;
     vm.runInContext('onMainWindowUnload({window:Zotero.getMainWindow()})',assistantApp.context);
     assert.equal(assistantApp.doc.documentElement.contains(assistantRoot),false);
+    loadAssistant();
+    assert.equal(assistantApp.node("floating-assistant").style["--zqs-custom-bottom"], "349px",
+        "A recreated window uses the saved position");
+    vm.runInContext('onMainWindowUnload({window:Zotero.getMainWindow()})',assistantApp.context);
+
+    // Both menu entry points use the same confirmed stop as the robot.
+    for (const fromMenuBar of [false, true]) {
+        const stopApp = setup();
+        let stopButton, trigger;
+        if (fromMenuBar) {
+            const tools = stopApp.doc.createElementNS("", "menu");
+            tools.id = "toolsMenu";
+            stopApp.doc.documentElement.append(tools);
+            stopApp.doc.defaultView.MozXULElement = {insertFTLIfNeeded() {}};
+            vm.runInContext('onMainWindowLoad({window:Zotero.getMainWindow()})',stopApp.context);
+            stopButton = stopApp.doc.getElementById("zitatlotse-menu-stop-service");
+            trigger = () => stopButton.fire("command");
+        } else {
+            stopApp.open();
+            stopButton = stopApp.node("stop-service");
+            trigger = () => stopButton.click();
+        }
+        await trigger();
+        assert.equal(stopApp.serviceStops,0,"Cancelling keeps the search service running");
+        stopApp.confirm(true);
+        await trigger();
+        assert.equal(stopApp.serviceStops,1);
+        assert.equal(vm.runInContext("runtimeState.phase",stopApp.context),"sleeping");
+        if (fromMenuBar) {
+            await stopButton.parentElement.fire("popupshowing");
+            assert.equal(stopButton.attributes.disabled,"true");
+        } else {
+            assert.equal(stopButton.disabled,true);
+        }
+    }
+
+    // Statistics only record after consent and survive an add-on restart.
+    const disk = new Map();
+    const statisticsApp = () => {
+        const app = setup();
+        app.context.PathUtils = {profileDir:"local-profile", join:(...parts) => parts.join("/")};
+        app.context.IOUtils = {
+            exists:async path => disk.has(path),
+            readJSON:async path => JSON.parse(disk.get(path)),
+            writeJSON:async (path, data) => disk.set(path, JSON.stringify(data)),
+        };
+        return app;
+    };
+    const statsApp = statisticsApp();
+    const openStats = async app => {
+        app.open(7, "preferences");
+        app.node("statistics").open = true;
+        await app.node("statistics").fire("toggle");
+    };
+    const searchForStatistics = async (providerData = null) => {
+        statsApp.open(7, providerData ? "chat" : "search");
+        statsApp.node(providerData ? "chat-input" : "search-input").value = "private query marker";
+        const running = statsApp.node(providerData ? "chat-send" : "search-send").click();
+        await flush();
+        const pending = statsApp.pending.shift();
+        if (providerData) assert.equal(pending.data.collect_statistics, true);
+        statsApp.advanceClock(providerData ? 1500 : 500);
+        pending.resolve(response("private quotation marker", providerData || {rag_timing:{requests:1,average_ms:80}}));
+        await running;
+        await vm.runInContext("statisticsWrites", statsApp.context);
+    };
+    await searchForStatistics();
+    assert.equal(disk.size, 0, "The default setting must not create a statistics file");
+    await openStats(statsApp);
+    statsApp.node("save-statistics").checked = true;
+    await statsApp.node("save-statistics").fire("change");
+    await searchForStatistics();
+    await searchForStatistics({
+        api_timing:{requests:2,average_ms:300},
+        rag_timing:{requests:3,average_ms:40},
+        usage:{calls:2,reported_calls:2,input_tokens:1000,output_tokens:500,
+            models:{"deepseek:deepseek-flash":{provider:"deepseek",model:"deepseek-flash",calls:2,reported_calls:2,
+                input_tokens:1000,output_tokens:500}}},
+    });
+    const raw = disk.get("local-profile/zitatlotse-statistics.json");
+    assert.doesNotMatch(raw, /private query marker|private quotation marker|Antwort mit Beleg/);
+    assert.deepEqual(JSON.parse(raw).searches.map(({mode,elapsed_ms}) => [mode,elapsed_ms]), [["direct",500],["chat",1500]]);
+    const reopenedStats = statisticsApp();
+    await openStats(reopenedStats);
+    assert.match(reopenedStats.node("statistics-dashboard").textContent, /Ø Suchzeit1 s/);
+    assert.match(reopenedStats.node("statistics-dashboard").textContent, /Ø RAG-Antwortzeit50 ms/);
+    assert.match(reopenedStats.node("statistics-dashboard").textContent, /API-Antwortzeit300 ms/);
+    assert.match(reopenedStats.node("statistics-dashboard").textContent, /0,0009/);
+    const rates = reopenedStats.node("statistics-dashboard").children.at(-1);
+    const rateFields = rates.children.at(-1).children.at(-1);
+    rateFields.children[0].children.at(-1).value = "0,60";
+    await rateFields.children.at(-1).click();
+    await flush();
+    assert.equal(JSON.parse(disk.get("local-profile/zitatlotse-statistics.json")).prices["deepseek:deepseek-flash"].input, 0.6);
+    assert.match(reopenedStats.node("statistics-dashboard").textContent, /0,0012/);
+    reopenedStats.node("statistics-mode").value = "direct";
+    await reopenedStats.node("statistics-mode").fire("change");
+    assert.match(reopenedStats.node("statistics-dashboard").textContent, /Ø Suchzeit500 ms/);
+    assert.doesNotMatch(reopenedStats.node("statistics-dashboard").textContent, /deepseek-flash/);
+    const recorded = disk.get("local-profile/zitatlotse-statistics.json");
+    statsApp.open(7, "preferences");
+    statsApp.node("save-statistics").checked = false;
+    await statsApp.node("save-statistics").fire("change");
+    await searchForStatistics();
+    assert.equal(disk.get("local-profile/zitatlotse-statistics.json"), recorded, "Pausing keeps the saved history intact");
+    const clearHistory = reopenedStats.node("statistics").children[1].children.at(-1);
+    await clearHistory.click();
+    assert.equal(disk.get("local-profile/zitatlotse-statistics.json"), recorded, "Deletion requires confirmation");
+    reopenedStats.confirm(true);
+    await clearHistory.click();
+    const cleared = JSON.parse(disk.get("local-profile/zitatlotse-statistics.json"));
+    assert.equal(cleared.searches.length, 0);
+    assert.equal(cleared.prices["deepseek:deepseek-flash"].input, 0.6);
 
     // Polling and the final reply leave the reader's scroll positions alone.
     const scrollApp = setup();
@@ -1256,7 +1730,7 @@ function previewHTML(doc) {
     assert.equal(searchVisual.style.display, "block", "The mascot appears during the search");
     assert.equal(mascot.hidden,false);
     assert.equal(lensMascot.hidden,true);
-    const scrollPanel = scrollApp.node("panel");
+    const scrollPanel = scrollApp.node("main");
     const scrollHistory = scrollApp.node("chat-history");
     const originalBubble = scrollHistory.children[0];
     scrollPanel.scrollTop = 170;
@@ -1290,6 +1764,12 @@ function previewHTML(doc) {
     const finishedArm = finishedMascot.children[1].children.find(part => part.attributes.class === "zqs-mascot-arm");
     assert.equal(finishedArm.children[0].attributes.class, "zqs-mascot-hand",
         "The completion pose waves with a separate forearm");
+    const celebration = finishedMascot.children[2];
+    assert.equal(celebration.hidden,false,"The full search celebrates the new results once");
+    assert.equal(finishedMascot.children[1].hidden,true);
+    await celebration.fire("animationend", {animationName:"zqs-mascot-celebrate"});
+    assert.equal(celebration.hidden,true);
+    assert.equal(finishedMascot.children[1].hidden,false,"The waving pose returns after the jump");
     assert.match(scrollHistory.textContent, /Search completed/);
     assert.equal(scrollHistory.scrollTop, 45, "An incoming message must not interrupt reading");
     assert.equal(scrollApp.node("chat-results").scrollRequest, undefined, "Completion must respect manual scrolling");
@@ -1301,6 +1781,7 @@ function previewHTML(doc) {
         getClientRects() {return [{right:182,top:96,bottom:100}];},
     });
     await activityListDuringOpen.fire("scroll");
+    assert.equal(celebration.hidden,true,"Scrolling does not replay the jump");
     assert.equal(finishedMascot.parentElement.id, "zqs-ai-activity",
         "The opening animation must not push the mascot out of the expanded activity log");
     assert.equal(finishedMascot.style["--zqs-mascot-size"], "128px");
@@ -1475,6 +1956,7 @@ function previewHTML(doc) {
     assert.equal(invalidModelApp.node("direct-relevance-highest"),null);
     const changeModel = invalidModelApp.node("direct-relevance").children.at(-1);
     await changeModel.click();
+    await flush();
     assert.equal(invalidModelApp.node("embedding-model").value,"ProsusAI/finbert");
     assert.match(invalidModelApp.node("embedding-status").textContent,/Index neu berechnen/);
     assert.equal(invalidModelApp.embeddingWrites.length,0,"The warning never silently rebuilds the user's database");

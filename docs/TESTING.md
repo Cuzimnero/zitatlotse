@@ -1,6 +1,6 @@
 # Extended test harness
 
-Run `python run_tests.py` from the repository with `requirements-dev.txt` installed and Node.js available. For candidate archive verification and the isolated Windows setup/process-loss test, use `python run_tests.py --xpi dist/Zitatlotse-0.33.1.xpi --startup`.
+Run `python run_tests.py` from the repository with `requirements-dev.txt` installed and Node.js available. For candidate archive verification and the isolated Windows setup/process-loss test, use `python run_tests.py --xpi dist/Zitatlotse-0.37.2.xpi --startup`. Keep the matching `windows-x64-runtime.zip` next to the XPI.
 
 The runner produces per-method JSON and Markdown reports, individual logs and an optional disposable runtime installation under a new `outputs/test-runs` directory. It returns a nonzero exit code on failures. Existing output directories are never reused.
 
@@ -34,10 +34,10 @@ These tests use temporary/synthetic data and simulated encoders or provider resp
 ```powershell
 python build_runtime.py
 python package.py
-.\test_runtime_setup.ps1 -Xpi .\dist\Zitatlotse-0.33.1.xpi -TestRoot .\outputs\runtime-test -Port 18765
+.\test_runtime_setup.ps1 -Xpi .\dist\Zitatlotse-0.37.2.xpi -TestRoot .\outputs\runtime-test -Port 18765
 ```
 
-The check installs the bundled runtime in a separate test folder, removes Python from `PATH` and blocks model downloads. It checks actual service availability, progress, recovery after complete process loss and preservation of the test database. It does not use the regular installation on port 8765 or make cloud requests. It does not reboot the operating system.
+The check uses the separate runtime ZIP in a disposable Windows installation. It verifies that setup rejects a missing approval, a wrong file size and a wrong checksum. It also checks service availability, extraction progress, runtime reuse, recovery after process loss and preservation of the test database.
 
 ## 2. Real local models with synthetic PDFs
 
@@ -45,7 +45,7 @@ Install the full backend dependencies:
 
 ```powershell
 python -m pip install -r backend\requirements.txt
-python backend\smoke_model_catalog.py intfloat/multilingual-e5-small
+python backend\tools\smoke_model_catalog.py intfloat/multilingual-e5-small
 ```
 
 The script creates synthetic PDFs and a temporary index. It checks actual model inference, passage location, library boundaries, an unrelated query and reloading the index. Missing model weights are downloaded. `HF_HOME` can point to an existing cache; set `HF_HUB_OFFLINE=1` to prevent downloads if all required weights are already cached.
@@ -53,17 +53,17 @@ The script creates synthetic PDFs and a temporary index. It checks actual model 
 To test a custom embedding model with a synthetic database:
 
 ```powershell
-python backend\smoke_custom_embedding.py --cache .\outputs\model-cache --output .\outputs\custom-model.json
+python backend\tools\smoke_custom_embedding.py --cache .\outputs\model-cache --output .\outputs\custom-model.json
 ```
 
 This script uses a fixed small Hugging Face test encoder and an isolated database. It does not replace a model change against a real user library.
 
 ## 3. Live AI search runs
 
-`backend/smoke_ai_search.py` uses the **configured provider** of the running service. It may transmit document text and incur costs. Use only deliberately selected test documents. The `--live` flag is required.
+`backend/tools/smoke_ai_search.py` uses the **configured provider** of the running service. It may transmit document text and incur costs. Use only deliberately selected test documents. The `--live` flag is required.
 
 ```powershell
-python backend\smoke_ai_search.py --live --library 1 --case dino_teacher --case unrelated --attachment-key YOUR_DINO_KEY --output .\outputs\ai-search.json
+python backend\tools\smoke_ai_search.py --live --library 1 --case dino_teacher --case unrelated --attachment-key YOUR_DINO_KEY --output .\outputs\ai-search.json
 ```
 
 Replace `YOUR_DINO_KEY` with the attachment key for your processed DINO PDF. The example queries expect relevant DINO/MiVOLO/distillation papers and are not valid positive tests for an arbitrary library. Create new verified cases for other documents.

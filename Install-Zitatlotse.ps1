@@ -4,8 +4,12 @@ $ErrorActionPreference = 'Stop'
 $powerShell = (Get-Command powershell.exe -ErrorAction Stop).Source
 $sourceRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $sourceBackend = Join-Path $sourceRoot 'backend'
-if (-not (Test-Path -LiteralPath (Join-Path $sourceBackend 'server.py'))) {
-    throw 'Backend-Dateien fehlen. Bitte das gesamte Quellcode-Archiv entpacken.'
+$backendPackages = @('providers', 'retrieval', 'search')
+$backendFiles = @('server.py', 'launcher.py', 'settings.py', 'diagnostics.py', 'requirements.txt')
+foreach ($file in ($backendFiles + ($backendPackages | ForEach-Object { "$_\__init__.py" }))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $sourceBackend $file))) {
+        throw 'Backend-Dateien fehlen. Bitte das gesamte Quellcode-Archiv entpacken.'
+    }
 }
 # AppData writes from packaged desktop apps can be virtualized into their private
 # LocalCache. A profile-root folder stays visible to Zotero and Task Scheduler.
@@ -26,10 +30,20 @@ $backgroundPython = Join-Path $targetBackend '.venv\Scripts\pythonw.exe'
 $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 if ($existingTask) {
     $knownExecutables = @($backgroundPython, $legacyPython.Replace('python.exe','pythonw.exe'))
-    if (-not ($existingTask.Actions | Where-Object { $_.Execute -in $knownExecutables })) {
-        throw 'Der Aufgabenname Zitatlotse Search Service wird von einem anderen Programm verwendet.'
+    $foreignActions = @($existingTask.Actions | Where-Object {
+        $_.Execute -notin $knownExecutables -or $_.Arguments -notmatch 'launcher\.py.*--supervise'
+    })
+    if ($existingTask.Actions -and -not $foreignActions.Count) {
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     }
-    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+}
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$oldRun = (Get-ItemProperty -LiteralPath $runKey -Name 'Zitatlotse' -ErrorAction SilentlyContinue).Zitatlotse
+if ($oldRun -and $oldRun -match 'launcher\.py.*--supervise' -and ($ownedRoots | Where-Object {
+    $oldRun.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0
+})) {
+    Remove-ItemProperty -LiteralPath $runKey -Name 'Zitatlotse'
 }
 # Stop only installed Zitatlotse Python processes, supervisors before workers.
 $ownedProcesses = Get-CimInstance Win32_Process | Where-Object {
@@ -60,8 +74,14 @@ if (Test-Path -LiteralPath $legacyBackend) {
         }
     }
 }
-foreach ($name in @('engine.py', 'server.py', 'launcher.py', 'settings.py', 'agent_search.py', 'embedding_models.py', 'provider_models.py', 'evidence_search.py', 'search_activity.py', 'search_scope.py', 'document_relevance.py', 'requirements.txt')) {
-    Copy-Item -LiteralPath (Join-Path $sourceBackend $name) -Destination (Join-Path $targetBackend $name) -Force
+foreach ($name in $backendFiles) {
+    Copy-Item -LiteralPath (Join-Path $sourceBackend $name) -Destination $targetBackend -Force
+}
+foreach ($package in $backendPackages) {
+    $targetPackage = Join-Path $targetBackend $package
+    New-Item -ItemType Directory -Path $targetPackage -Force | Out-Null
+    Get-ChildItem -LiteralPath (Join-Path $sourceBackend $package) -File -Filter '*.py' |
+        ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $targetPackage -Force }
 }
 Copy-Item -LiteralPath (Join-Path $sourceRoot 'Start-Zitatlotse.ps1') -Destination (Join-Path $installRoot 'Start-Zitatlotse.ps1') -Force
 
@@ -90,61 +110,5 @@ if ($Python) { $prepareArgs += @('-Python', $Python) }
 & $powerShell @prepareArgs
 if ($LASTEXITCODE -ne 0) { throw 'Python-Umgebung konnte nicht vorbereitet werden. Details: backend\data\setup.log' }
 
-$startup = [Environment]::GetFolderPath('Startup')
-New-Item -ItemType Directory -Path $startup -Force | Out-Null
-$shortcutPath = Join-Path $startup 'Zitatlotse.lnk'
-$workerArguments = '"' + (Join-Path $targetBackend 'launcher.py') + '" --supervise'
-$userIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$autostartMode = 'scheduled_task'
-try {
-    $action = New-ScheduledTaskAction -Execute $backgroundPython -Argument $workerArguments -WorkingDirectory $targetBackend
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userIdentity
-    $trigger.Delay = 'PT10S'
-    $principal = New-ScheduledTaskPrincipal -UserId $userIdentity -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-    $oldRun = (Get-ItemProperty -LiteralPath $runKey -Name 'Zitatlotse' -ErrorAction SilentlyContinue).Zitatlotse
-    if ($oldRun -and ($ownedRoots | Where-Object { $oldRun.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 })) {
-        Remove-ItemProperty -LiteralPath $runKey -Name 'Zitatlotse'
-    }
-} catch {
-    # A restricted Windows account can still register its own logon launcher.
-    $autostartMode = 'user_run'
-    New-Item -Path $runKey -Force | Out-Null
-    Set-ItemProperty -LiteralPath $runKey -Name 'Zitatlotse' -Value ('"' + $backgroundPython + '" ' + $workerArguments)
-    Write-Warning 'Windows-Aufgabe nicht verfügbar; Autostart im aktuellen Benutzerprofil eingerichtet.'
-}
-@{mode=$autostartMode;user=$userIdentity;executable=$backgroundPython;arguments=$workerArguments} | ConvertTo-Json |
-    Set-Content -LiteralPath (Join-Path $targetData 'autostart.json') -Encoding UTF8
-if (Test-Path -LiteralPath $shortcutPath) { Remove-Item -LiteralPath $shortcutPath }
-
-$listener = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue |
-    Select-Object -First 1
-if ($listener) {
-    $owner = Get-CimInstance Win32_Process -Filter "ProcessId = $($listener.OwningProcess)"
-    if (-not $owner -or -not $owner.CommandLine -or
-        -not ($ownedRoots | Where-Object { $owner.CommandLine.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) -or
-        $owner.CommandLine -notmatch '(launcher|server)\.py') {
-        throw 'Port 8765 wird von einem anderen Programm verwendet. Der Suchdienst wurde nicht ersetzt.'
-    }
-    Stop-Process -Id $owner.ProcessId -ErrorAction Stop
-    for ($attempt = 0; $attempt -lt 20; $attempt++) {
-        if (-not (Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue)) { break }
-        Start-Sleep -Milliseconds 250
-    }
-}
-if ($autostartMode -eq 'scheduled_task') { Start-ScheduledTask -TaskName $taskName }
-else { Start-Process -FilePath $backgroundPython -ArgumentList $workerArguments -WorkingDirectory $targetBackend -WindowStyle Hidden }
-$ready = $false
-for ($attempt = 0; $attempt -lt 60; $attempt++) {
-    try {
-        $health = Invoke-RestMethod 'http://127.0.0.1:8765/health' -TimeoutSec 2
-        if ($health.ok -and $health.service -eq 'zitatlotse') { $ready = $true; break }
-    } catch { }
-    Start-Sleep -Milliseconds 500
-}
-if (-not $ready) { throw "Der installierte Suchdienst antwortet nicht. Details: $targetData\service.log" }
 Write-Host "Zitatlotse ist fest installiert unter: $installRoot"
-Write-Host 'Der Suchdienst startet bei jeder Windows-Anmeldung automatisch und startet fehlgeschlagene Worker erneut.'
-Write-Host 'Beim ersten Start werden gegebenenfalls Python-Pakete und Modelle installiert.'
+Write-Host 'Zotero startet den Suchdienst bei Bedarf. Beim ersten Suchlauf können Modelle geladen werden.'

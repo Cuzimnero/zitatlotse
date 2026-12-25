@@ -51,7 +51,7 @@ if ($PrepareOnly) {
 Stop-Transcript | Out-Null
 $backgroundPython = Join-Path $backend '.venv\Scripts\pythonw.exe'
 if (-not (Test-Path -LiteralPath $backgroundPython)) { throw 'pythonw.exe fehlt. Bitte Install-Zitatlotse.ps1 ausführen.' }
-$workerArguments = '"' + (Join-Path $backend 'launcher.py') + '" --supervise'
+$workerArguments = '"' + (Join-Path $backend 'launcher.py') + '" --supervise --standalone'
 Start-Process -FilePath $backgroundPython -ArgumentList $workerArguments -WorkingDirectory $backend -WindowStyle Hidden
 for ($attempt = 0; $attempt -lt 60; $attempt++) {
     try {

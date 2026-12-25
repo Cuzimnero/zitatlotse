@@ -9,15 +9,15 @@ flowchart TB
     Z[Zotero 10: libraries / collections / reader] <--> P[plugin/bootstrap.js]
     P <-->|Local HTTP on 127.0.0.1:8765| S[backend/server.py]
     L[launcher.py: supervisor and process lock] --> S
-    S --> E[engine.py: processing and search]
+    S --> E[retrieval/engine.py]
     E --> M[Local encoder and BERTScore]
     E <--> D[(SQLite)]
-    S --> A[agent_search.py / evidence_search.py]
+    S --> A[search/agent_search.py and evidence_search.py]
     A --> E
     A <-->|Optional model calls| K[OpenAI / Anthropic / DeepSeek / Ollama]
-    S --> R[document_relevance.py]
+    S --> R[retrieval/document_relevance.py]
     R --> E
-    S --> J[search_activity.py: jobs / events / cancellation]
+    S --> J[search/search_activity.py]
 ```
 
 ## Files and responsibilities
@@ -26,16 +26,14 @@ flowchart TB
 | --- | --- |
 | `plugin/bootstrap.js` | Zotero integration, processing, search scope, UI, reader, citation style, temporary sessions and startup requests. |
 | `backend/server.py` | Local HTTP endpoints, provider requests, one-step AI search and connection tests. |
-| `backend/launcher.py` | Instance lock, logging, worker startup and recovery. |
-| `backend/engine.py` | SQLite, PDF text, chunks, topic features, language estimation, cosine, BERTScore, search state and saved quotations. |
-| `backend/embedding_models.py` | Model profiles, custom Hugging Face models, input prefixes, compatibility checks and atomic rebuilds. |
-| `backend/provider_models.py` | Model catalogs and suggestions for each AI provider. |
-| `backend/agent_search.py` | Multi-step search loop, tools, budgets, reference validation and fallbacks. |
-| `backend/evidence_search.py` | Evidence searches, supporting/opposing/neutral review and tally. |
-| `backend/document_relevance.py` | Highest chunk score per document, content deduplication and relative groups. |
-| `backend/search_scope.py` | Validation and comparison of the fixed library/file selection. |
-| `backend/search_activity.py` | Asynchronous search jobs, events, status queries and cancellation. |
+| `backend/launcher.py` | Instance lock, logging and worker lifecycle. |
+| `backend/retrieval/` | PDF indexing, embedding models, passage retrieval, document relevance and collection scope. |
+| `backend/search/` | Agentic search, evidence review, background jobs and progress events. |
+| `backend/providers/` | Provider model lists, ChatGPT authentication, request budgets and usage tracking. |
 | `backend/settings.py` | Configuration and API keys through the OS credential store. |
+| `backend/tests/` | Automated backend tests. |
+| `backend/tools/` | Manual diagnostics and model smoke tests. |
+| `backend/data/` | Local SQLite index, settings, model cache and logs. |
 
 ## Processing and storage
 
@@ -51,8 +49,8 @@ The main tables are `documents`, `chunks`, `saved_quotes` and `index_metadata`. 
 
 1. **Set scope:** one library ID and optionally a fixed attachment list for a collection. An empty list stays empty.
 2. **Coarse document filter:** for larger libraries, remove documents that appear especially distant. At least 85% are generally retained; matching topic features may retain additional documents. Short single-term queries bypass this exclusion.
-3. **Cosine:** compare the query with every chunk in the remaining documents. Pass candidates within 0.06 of the best direct-search score to the next stage. Handle multilingual and AI query variants so that a stronger variant does not displace a suitable result from another variant.
-4. **Optional BERTScore:** normal mode reranks qualifying candidates in bounded batches. With acceleration enabled (default), initially score up to 40 and retain the remainder for pagination; published pages keep their order. The combined ordering uses 65% BERTScore and 35% cosine. Fast mode never loads/calls BERTScore; its ordering uses cosine alone and reports `bert_score: null`, with a broad cosine floor of 0.50 (or the existing model-specific floor). These scores are not interchangeable with the thorough mixed scores.
+3. **Cosine and BM25:** compare the query with every chunk in the remaining documents. Pass vector candidates within 0.06 of the best direct-search score. Independently search the selected scope with SQLite FTS5, respecting the query for each document language. FTS5 indexes existing chunk text on the first search and follows subsequent chunk changes. Reciprocal Rank Fusion merges the two candidate rankings.
+4. **Optional BERTScore:** normal mode reranks the fused candidates in bounded batches using 65% BERTScore and 35% cosine. With acceleration enabled (default), initially score up to 40 and retain the remainder for pagination. Candidates admitted through BM25 still need sufficient BERTScore. Fast mode uses the fused ranking with no BERTScore. The existing cosine floor applies to candidates without a qualifying full-text match.
 5. **Validate and deduplicate:** apply relevance thresholds, literal-query cases and model-specific rules; remove repeated original passages. A matching short literal query should retain distinct real occurrences.
 6. **Paginate:** store verified results and search state; show at most 20 quotations per UI page. Search states expire after 900 seconds.
 
@@ -64,7 +62,7 @@ The persisted `search_mode` setting is either `thorough` or `fast`. The HTTP ser
 
 ## AI and evidence layer
 
-Acceleration starts normal chat with planning and review, adding native follow-up only if evidence is missing. A shared five-request budget includes retries. Evidence assessment remains complete, using size-bounded batches of up to 24 passages; it is exempt from that chat ceiling. [Details](PERFORMANCE-EXPERIMENT.md).
+Acceleration starts normal chat with planning and review, adding native follow-up only if evidence is missing. A shared five-request budget includes retries. Evidence review has a separate request budget. The first stage screens uncached passages during retrieval. The second reviews possible evidence, ambiguous cases and entire batches with invalid screening references. Both stages use the selected connection and share a per-job concurrency limit. Only final scoped passages count toward the balance. [Details](PERFORMANCE-EXPERIMENT.md).
 
 One-step AI search formulates query variants in document languages, uses the local search flow and reviews a limited set of original passages. Multi-step search lets a model make real `search_library` calls. Each step can include up to 20 original passages from retrieved candidates in the model context. `finish_search` refers to validated sources.
 
@@ -90,10 +88,10 @@ A new model or input configuration requires new chunk and topic vectors. After c
 
 ## Windows startup
 
-The release XPI contains the embedded Windows x64 Python runtime, CPU libraries, backend and `runtime/setup.ps1`. Zotero extracts the package under `%USERPROFILE%\.zitatlotse`, verifies SHA-256 and imports, then starts the absolute Python/launcher path automatically. The launcher uses an OS file lock to prevent parallel supervisors and restarts a crashed search worker with bounded increasing delays.
+The release XPI contains the embedded Windows x64 Python runtime, CPU libraries, backend and `runtime/setup.ps1`. Zotero extracts the package under `%USERPROFILE%\.zitatlotse`, verifies SHA-256 and imports, then starts the absolute Python/launcher path. The launcher uses an OS file lock to prevent parallel supervisors and can replace a crashed worker once.
 
-Zotero starts the service when the add-on loads, the window opens or the connection is lost. A 30-second check also detects loss of the whole process tree. The standard XPI installation needs no Windows task or preinstalled Python. HTTP availability and full model readiness are separate states. See [installation](INSTALLATION.md) and [test status](STATUS.md).
+Zotero starts the service in the background. The supervisor waits on Zotero’s Windows process handle and closes the worker's control pipe when Zotero exits. The worker blocks until a request, a shutdown signal or the 15-minute idle deadline. A confirmed stop from the desktop robot ends the worker and supervisor. A new search wakes a stopped service. See [installation](INSTALLATION.md).
 
 ## Scaling
 
-Cosine comparison is still an exact vector scan; its cost grows with the number of chunks considered. BERTScore is significantly more expensive, so it runs only after cosine selection. Query embeddings use a 128-entry LRU; reusable vector matrices have a 64 MiB budget and otherwise stream. Database/model changes invalidate matrix snapshots. An ANN index and broader relevance calibration remain future work.
+Cosine comparison is still an exact vector scan; its cost grows with the number of chunks considered. BERTScore runs after candidate selection and fusion. Query embeddings use a 128-entry LRU; reusable vector matrices have a 64 MiB budget and otherwise stream. Database/model changes invalidate matrix snapshots.

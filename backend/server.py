@@ -2,18 +2,23 @@
 from __future__ import annotations
 
 import json
+import importlib
 import os
 import re
+import selectors
+import socket
 import sys
+import threading
 import time
 import traceback
 import urllib.request
 import urllib.error
 from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import diagnostics
 
 _data_dir = Path(__file__).parent / "data"
 _data_dir.mkdir(exist_ok=True)
@@ -27,19 +32,20 @@ MODELS_CACHED = bool(
 # Model loading tries the local cache first. Do not globally force offline mode:
 # a confirmed embedding-model change may need to download a different model.
 
-from engine import Engine, short_search_term
+from retrieval.engine import Engine, SEARCH_SESSION_SECONDS, short_search_term
 from settings import get_key, get_settings, save_settings, saved_connections, validate_ollama_url
-from agent_search import agentic_search, result_store, citation_refs
-from embedding_models import EmbeddingManager
-from evidence_search import evidence_search, EvidenceJobs, parse_json
-from search_activity import SearchJobs, SearchCancelled, retrieve_page
-from search_scope import scope_fields, scoped_languages, check_hit_scope, selected_search_language, query_languages
-from document_relevance import document_relevance
-from provider_models import discover_models
-from search_budget import call_budget
-from search_usage import IncompleteModelResponse, ModelRateLimited, read_model_response
-from chatgpt_auth import ChatGPTPlanError, chatgpt_accounts
-from chatgpt_responses import call_text, models_for_account
+from search.agent_search import agentic_search, result_store, citation_refs, EVIDENCE_INPUT_RULE, answer_preview
+from providers.deepseek_stream import read_stream
+from retrieval.embedding_models import EmbeddingManager
+from search.evidence_search import evidence_search, EvidenceJobs, parse_json
+from search.search_activity import SearchJobs, SearchCancelled, retrieve_page
+from retrieval.search_scope import SearchExpired, scope_fields, scoped_languages, check_hit_scope, selected_search_language, query_languages
+from retrieval.document_relevance import document_relevance
+from providers.provider_models import discover_models
+from providers.search_budget import call_budget
+from providers.search_usage import IncompleteModelResponse, ModelRateLimited, read_model_response
+from providers.chatgpt_auth import ChatGPTPlanError, chatgpt_accounts
+from providers.chatgpt_responses import call_text, models_for_account
 
 engine = Engine()
 embedding_manager = EmbeddingManager(engine)
@@ -67,7 +73,7 @@ def call_llm(prompt: str, settings: dict) -> str:
     model = settings["model"]
     purpose = settings.get("_purpose")
     routing = purpose == "routing"
-    max_tokens = 512 if routing else 4096
+    max_tokens = (2048 if settings.get("_plan_languages") else 512) if routing else 4096
     headers = {"Content-Type": "application/json"}
     if provider == "ollama":
         url = settings["ollama_url"] + "/api/generate"
@@ -85,9 +91,15 @@ def call_llm(prompt: str, settings: dict) -> str:
         payload = {"model": model, "messages": [{"role": "user", "content": prompt}],
                    "response_format": {"type": "json_object"}, "max_tokens": max_tokens}
         if provider == "deepseek":
-            if routing:
+            if purpose == "evidence_review" and settings.get("_detail_review"):
+                # The experimental second pass still judges every candidate.
+                # Reserve the generation budget for its structured verdicts.
+                payload.update(max_tokens=8192, thinking={"type":"disabled"})
+            elif routing or purpose == "evidence_screen":
                 payload["thinking"] = {"type":"disabled"}
-            elif settings.get("latency_optimized") and purpose == "planning":
+                if purpose == "evidence_screen":
+                    payload["max_tokens"] = 8192
+            elif (settings.get("latency_optimized") or settings.get("_screen_planner")) and purpose == "planning":
                 payload.update(max_tokens=2048, thinking={"type":"disabled"})
             else:
                 payload.update(max_tokens=32768 if purpose == "evidence_review" else 16384,
@@ -99,27 +111,24 @@ def call_llm(prompt: str, settings: dict) -> str:
         raise ValueError("Bitte einen LLM-Anbieter auswählen")
     if provider != "ollama" and not get_key(provider):
         raise ValueError("API-Schlüssel für " + provider + " fehlt")
+    preview = settings.get("_preview") if provider == "deepseek" else None
+    if preview:
+        payload.update(stream=True, stream_options={"include_usage":True})
     req = urllib.request.Request(url, json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
     attempts = 2 if provider == "ollama" and not routing else 1
     timeout = 240 if provider == "deepseek" and purpose == "evidence_review" else 120
     for attempt in range(attempts):
         try:
-            answer = read_model_response(req, provider, timeout)
+            if preview:
+                answer = read_model_response(req, provider, timeout, decode=lambda response:read_stream(response, preview))
+            else:
+                answer = read_model_response(req, provider, timeout)
             break
         except urllib.error.HTTPError as exc:
-            if exc.code == 429 and purpose == "evidence_review" and provider != "ollama":
-                header = exc.headers.get("Retry-After") if exc.headers else None
-                retry_after = 2
-                if header:
-                    try:
-                        retry_after = max(0, int(header))
-                    except ValueError:
-                        try:
-                            retry_after = max(0, parsedate_to_datetime(header).timestamp() - time.time())
-                        except (TypeError, ValueError, OverflowError, OSError):
-                            pass
+            if exc.code == 429 and purpose in {"evidence_review", "evidence_screen"}:
+                limited = ModelRateLimited.from_headers(provider, exc.headers)
                 exc.close()
-                raise ModelRateLimited(provider, retry_after) from None
+                raise limited from None
             if attempt + 1 < attempts and exc.code in {500, 502, 503, 504}:
                 time.sleep(0.5)
                 continue
@@ -184,7 +193,7 @@ def review_chat_results(question: str, results: list[dict], settings: dict,
         "Select only passages that directly support the answer; omit irrelevant or weak matches. "
         "If the passages do not support an answer, set has_evidence to false and selected_refs to []. "
         "Never invent quotations, sources or facts. Return only a JSON object with fields "
-        "answer (string), has_evidence (boolean), selected_refs (array of source numbers).\n"
+        "has_evidence (boolean), selected_refs (array of source numbers), answer (string), in that order.\n"
         "Question: " + question + "\nPassages: " + json.dumps(sources, ensure_ascii=False)
     )
     raw = call_llm(prompt, settings).strip()
@@ -218,6 +227,7 @@ def review_chat_results(question: str, results: list[dict], settings: dict,
 class SearchIntent:
     mode: str = "chat"
     claim: str = ""
+    queries: dict | None = None
 
 
 def classify_search_intent(data: dict, settings: dict, progress) -> SearchIntent:
@@ -229,6 +239,15 @@ def classify_search_intent(data: dict, settings: dict, progress) -> SearchIntent
     history = data.get("history")
     context = [str(entry.get("content", ""))[:450] for entry in history[-6:]
                if isinstance(entry, dict) and entry.get("role") == "user"] if isinstance(history, list) else []
+    targets = settings.get("_plan_languages")
+    planning = ""
+    if targets:
+        planning = (
+            "Also return queries, an object mapping EACH of these language codes to one short search string: "
+            + json.dumps(targets) + ". Preserve named methods, numbers, metrics, comparisons and negation. "
+            "For evidence use a neutral search for both sides. " + EVIDENCE_INPUT_RULE +
+            "If evidence was requested but there is no testable claim, leave claim and queries empty. "
+            "For normal chat always plan a search. ")
     prompt = (
         "Classify the current request for a Zotero library search. Do not answer it. "
         "Select evidence when the user asks to weigh supporting and opposing evidence, argue for and against a claim, "
@@ -241,7 +260,7 @@ def classify_search_intent(data: dict, settings: dict, progress) -> SearchIntent
         "Return only a JSON object with mode (chat or evidence) and claim (empty for chat). "
         "For evidence, write a standalone claim in the question's language. Preserve qualifiers, technical terms, "
         "and negation. For a trade-off, state the proposal being weighed. Do not invent a claim or facts.\n"
-        + json.dumps({"request": question, "previous_user_requests": context[-3:]}, ensure_ascii=False)
+        + planning + json.dumps({"request": question, "previous_user_requests": context[-3:]}, ensure_ascii=False)
     )
     progress(phase="routing", event={"type":"model_call", "purpose":"routing"})
     try:
@@ -249,11 +268,16 @@ def classify_search_intent(data: dict, settings: dict, progress) -> SearchIntent
         mode = route.get("mode")
         if mode not in ("chat", "evidence"):
             raise ValueError("Ungültiger Suchmodus")
-        intent = SearchIntent()
+        queries = route.get("queries")
+        planned = None
+        if targets and isinstance(queries, dict) and all(
+                isinstance(queries.get(k), str) and queries[k].strip() for k in targets):
+            planned = {k:queries[k].strip()[:500] for k in targets}
+        intent = SearchIntent(queries=planned)
         if mode == "evidence":
             claim = route.get("claim")
             claim = claim.strip()[:2000] if isinstance(claim, str) else ""
-            intent = SearchIntent(mode, claim or question)
+            intent = SearchIntent(mode, claim or question, planned if claim else None)
     except ChatGPTPlanError:
         raise
     except (ValueError, TypeError, KeyError, IndexError, OSError):
@@ -269,12 +293,18 @@ def chat_search(data: dict, progress=lambda **_: None) -> dict:
     started = time.monotonic()
     routing_calls = 0
     if data.get("mode") == "auto":
+        if settings["provider"] != "none" and settings.get("latency_optimized"):
+            languages = scoped_languages(engine, int(data["library_id"]), scope_fields(data))
+            settings["_plan_languages"] = sorted(query_languages(languages, settings["search_language"]))
         with call_budget(1, 15 if settings["provider"] == "ollama" else 10) as routing_budget:
             intent = classify_search_intent(data, settings, progress)
             routing_calls = routing_budget.used
         data = {**data, "mode":intent.mode}
         if intent.claim:
             data["message"] = intent.claim
+        if intent.queries:
+            settings["_routed_queries"] = intent.queries
+            progress(event={"type":"plan_reused"})
     if not settings.get("latency_optimized") or data.get("mode") == "evidence":
         return _chat_search(data, progress, settings)
     with call_budget(5 - routing_calls, 180 - (time.monotonic() - started)) as budget:
@@ -322,6 +352,7 @@ def _chat_search(data: dict, progress, settings: dict) -> dict:
             raise
         except Exception as exc:
             progress(event={"type":"fallback"})
+            progress(preview="")
             warning = ("Mehrstufige Suche nicht verfügbar; normale KI-Suche verwendet: " + str(exc)
                        if ui_lang == "de" else
                        "Multi-step search unavailable; using standard AI search: " + str(exc))
@@ -344,11 +375,11 @@ def _chat_search(data: dict, progress, settings: dict) -> dict:
             + "Current request: " + question
         )
         try:
-            progress(event={"type":"model_call", "purpose":"planning"})
-            raw = call_llm(prompt, {**settings, "_purpose":"planning"}).strip()
-            if raw.startswith("```"):
-                raw = raw.strip("`").removeprefix("json").strip()
-            plan = json.loads(raw)
+            if settings.get("_routed_queries"):
+                plan = {"queries":settings["_routed_queries"]}
+            else:
+                progress(event={"type":"model_call", "purpose":"planning"})
+                plan = parse_json(call_llm(prompt, {**settings, "_purpose":"planning"}))
             candidates = plan.get("queries", {})
             if not isinstance(candidates, dict):
                 raise ValueError("Ungültige KI-Antwort")
@@ -384,6 +415,7 @@ def _chat_search(data: dict, progress, settings: dict) -> dict:
             continue
         progress(event={"type":"search_started", "query":planned_query, "language":code})
     page = retrieve_page(engine, {"library_id": library_id, **scope, "query": retrieval_query,
+                               "defer_positions":data.get("defer_positions", False),
                                "search_mode": settings.get("search_mode", "thorough"),
                                "queries": queries, "limit": data.get("limit", 20),
                                "progressive": optimized,
@@ -421,7 +453,10 @@ def _chat_search(data: dict, progress, settings: dict) -> dict:
         try:
             progress(phase="reviewing", event={"type":"review_started", "count":len(results)})
             progress(event={"type":"model_call", "purpose":"review"})
-            answer, chosen = review_chat_results(question, results, settings, ui_lang)
+            options = settings
+            if settings["provider"] == "deepseek" and data.get("stream_preview") is True:
+                options = {**settings, "_preview":answer_preview(progress, range(1, min(len(results), 20) + 1))}
+            answer, chosen = review_chat_results(question, results, options, ui_lang)
             progress(event={"type":"review_complete", "count":len(chosen)})
             selected = {hit["id"] for hit in chosen}
             results = [{**hit, "reference_number": index, "recommended": hit["id"] in selected}
@@ -439,9 +474,11 @@ def _chat_search(data: dict, progress, settings: dict) -> dict:
             raise
         except Exception as exc:
             progress(event={"type":"fallback"})
+            progress(preview="")
             # Broader AI candidates may only be shown after a valid review.
             # If the provider fails, fall back to the stricter local retrieval.
             page = retrieve_page(engine, {"library_id":library_id, **scope, "query":retrieval_query,
+                                       "defer_positions":data.get("defer_positions", False),
                                        "progressive":optimized,
                                        "search_mode":settings.get("search_mode", "thorough"),
                                        "queries":queries, "limit":data.get("limit",20), "retrieval_mode":"direct"}, progress)
@@ -486,25 +523,45 @@ def _chat_search(data: dict, progress, settings: dict) -> dict:
             **{key:page[key] for key in ("progressive", "retrieval_complete", "scored_chunks", "candidate_count") if key in page}}
 
 
+TRACKED_REQUESTS = {"/search", "/chat/start", "/evidence/start", "/document-relevance",
+                    "/chat/status", "/evidence/status", "/health", "/status"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # pythonw.exe has no stderr; BaseHTTPRequestHandler's default logger
         # would abort the response before headers are sent.
         pass
 
+    def _begin_request(self, path):
+        self.request_started = time.monotonic()
+        self.diagnostic_path = path if path in TRACKED_REQUESTS else None
+        diagnostics.trace_id.set(diagnostics.request_id(self.headers.get("X-Zitatlotse-Request-Id")))
+        if self.diagnostic_path in TRACKED_REQUESTS:
+            diagnostics.event("http_start", path=self.diagnostic_path)
+
     def _send(self, status: int, body: dict):
         content = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(content)))
-        self.end_headers()
-        self.wfile.write(content)
+        disconnected = False
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+        except ConnectionError:
+            disconnected = True
+        if self.diagnostic_path:
+            diagnostics.event("http_end", path=self.diagnostic_path, status=status,
+                              elapsed_ms=diagnostics.elapsed_ms(self.request_started), bytes=len(content),
+                              disconnected=disconnected)
 
     def do_GET(self):
         parsed = urlsplit(self.path)
+        self._begin_request(parsed.path)
         if parsed.path == "/health":
             self._send(200, {"ok": True, "service": "zitatlotse", "llm": get_settings()["provider"],
-                             "version": "0.33.1",
+                             "version": "0.37.12",
                              "models_cached": MODELS_CACHED})
         elif parsed.path == "/settings":
             settings = get_settings()
@@ -523,6 +580,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "Unbekannter Endpunkt"})
 
     def do_POST(self):
+        self._begin_request(self.path)
         if (self.headers.get("X-Zitatlotse-Client") != "1" or
                 self.headers.get("Content-Type", "").split(";")[0] != "application/json"):
             self._send(403, {"error": "Nur lokale Add-on-Anfragen erlaubt"})
@@ -532,12 +590,18 @@ class Handler(BaseHTTPRequestHandler):
             if length < 1 or length > 2_000_000:
                 raise ValueError("Ungültige Anfragegröße")
             data = json.loads(self.rfile.read(length))
+            if self.path == "/service/stop":
+                self._send(200, {"ok": True})
+                self.server.stop_serving()
+                return
             if self.path == "/index":
                 result = engine.index_pdf(data)
             elif self.path == "/processing/status":
                 result = engine.processing_status(data)
             elif self.path == "/search-languages":
                 result = {"languages": scoped_languages(engine, int(data["library_id"]), scope_fields(data))}
+                if data.get("warmup") is True and result["languages"]:
+                    engine.warm_cached_encoder()
             elif self.path == "/search":
                 result = (result_store.page(data) if str(data.get("search_id", "")).startswith("agent-")
                           else retrieve_page(engine, {**data, **({"search_mode":get_settings()["search_mode"],
@@ -604,6 +668,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, result)
         except ChatGPTPlanError as exc:
             self._send(400, {"error":str(exc), "error_code":exc.code})
+        except SearchExpired as exc:
+            self._send(400, {"error":str(exc), "error_code":"search_expired"})
         except (ValueError, KeyError, TypeError) as exc:
             self._send(400, {"error": str(exc)})
         except Exception as exc:
@@ -613,15 +679,93 @@ class Handler(BaseHTTPRequestHandler):
 class LocalServer(ThreadingHTTPServer):
     allow_reuse_address = False
 
+    def __init__(self, address, handler):
+        super().__init__(address, handler)
+        self.activity_lock = threading.Lock()
+        self.active_requests = 0
+        self.last_request = time.monotonic()
+        self.stop_requested = threading.Event()
+        self.wake = None
+
+    def stop_serving(self):
+        self.stop_requested.set()
+        if self.wake is not None:
+            try:
+                self.wake.send(b"\0")
+            except OSError:
+                pass  # The listening socket is already closing.
+
     def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return  # A closed client socket does not stop the search service.
         with (_data_dir / "service.log").open("a", encoding="utf-8") as log:
             traceback.print_exc(file=log)
 
+    def process_request_thread(self, request, client_address):
+        with self.activity_lock:
+            self.active_requests += 1
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self.activity_lock:
+                self.active_requests -= 1
+                self.last_request = time.monotonic()
 
-def run():
-    if sys.stdout:
-        print("Zotero Zitatlotse: http://127.0.0.1:8765")
-    LocalServer(("127.0.0.1", int(os.environ.get("ZQS_PORT", "8765"))), Handler).serve_forever()
+    def serve_until_idle(self, supervisor_fd, idle_seconds):
+        # A blocking selector replaces HTTP polling. The supervisor pipe
+        # wakes it immediately on shutdown or if the supervisor itself dies.
+        self.timeout = 0
+        stop, wake = socket.socketpair()
+        with stop, wake, selectors.DefaultSelector() as selector:
+            self.wake = wake
+            selector.register(self, selectors.EVENT_READ)
+            selector.register(stop, selectors.EVENT_READ)
+            if supervisor_fd is not None:
+                def watch_supervisor():
+                    try:
+                        os.read(supervisor_fd, 1)
+                    finally:
+                        self.stop_serving()
+                threading.Thread(target=watch_supervisor, daemon=True).start()
+
+            while not self.stop_requested.is_set():
+                remaining = None
+                if idle_seconds > 0:
+                    with self.activity_lock:
+                        remaining = self.last_request + idle_seconds - time.monotonic()
+                        serving = self.active_requests > 0
+                    if remaining <= 0:
+                        if not serving and not engine.rebuilding and not (chat_jobs.running() or evidence_jobs.running()):
+                            return
+                        remaining = min(30, idle_seconds)
+                ready = [key.fileobj for key, _ in selector.select(remaining)]
+                if stop in ready:
+                    return
+                if self in ready:
+                    with self.activity_lock:
+                        self.last_request = time.monotonic()
+                    self.handle_request()
+
+
+def run(supervisor_fd=None):
+    port = int(os.environ.get("ZQS_PORT", "8765"))
+    # Keep pagination snapshots valid for their existing lifetime.
+    idle_seconds = float(os.environ.get("ZQS_IDLE_SECONDS", SEARCH_SESSION_SECONDS))
+    diagnostics.configure(_data_dir)
+    if os.name == "nt":
+        # Native ML libraries must initialize on the main thread before the
+        # first HTTP or supervisor thread. Model weights still load on demand.
+        with diagnostics.stage("load_search_runtime"):
+            importlib.import_module("sentence_transformers")
+            importlib.import_module("bert_score")
+    with LocalServer(("127.0.0.1", port), Handler) as service:
+        if sys.stdout:
+            print(f"Zotero Zitatlotse: http://127.0.0.1:{port}")
+        diagnostics.event("service_ready")
+        try:
+            service.serve_until_idle(supervisor_fd, idle_seconds)
+        finally:
+            diagnostics.event("service_exit")
 
 
 if __name__ == "__main__":

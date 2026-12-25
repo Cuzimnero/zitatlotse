@@ -104,7 +104,7 @@ The activity view shows technical search events and queries, not private model r
 - Search for supporting and opposing aspects; use multi-step search when enabled and available.
 - Ask the AI to assess retrieved candidates in groups.
 - Report completed batches and optionally show search duration, average retrieval and API times, and token usage.
-- Configure batch sizes, DeepSeek concurrency and pauses between request groups.
+- Choose one or two stages, set batch size, and save a separate concurrency limit for each provider. DeepSeek also supports pauses between groups.
 - Distinguish supporting, opposing and neutral/unclear evidence.
 - Distinguish direct evidence from evidence about a related aspect.
 - Show concise findings and reasons with original quotations and paper references.
@@ -192,12 +192,12 @@ The profiles are comparison candidates, not a ranking that guarantees search qua
 
 - Standard XPI installation with bundled Python, CPU libraries and backend under `%USERPROFILE%\.zitatlotse`.
 - Bind the search server only to `127.0.0.1:8765`.
-- Zotero automatically sets up the runtime and starts it when the add-on loads or the search window opens.
+- Zotero automatically sets up and starts the runtime when the application launches.
 - Show setup progress and retry failed setup.
-- Check service availability every 30 seconds while Zotero is open.
+- Wait for requests without periodic health checks.
 - Coalesce concurrent start requests and use an operating-system lock to prevent duplicate supervisors.
-- Restart a crashed search worker with increasing delays.
+- Replace a crashed search worker once per supervisor run.
 - Keep separate setup and service logs.
 - Preserve the index and models across updates; retain the previous installation as a migration backup.
 
-The old manual installer and its Windows startup task remain as legacy/developer paths. A real Windows reboot still needs testing. See [status](STATUS.md).
+The service is tied to the Zotero process. It releases memory after 15 minutes without requests or active work. A new search wakes the service after a manual or idle stop. See [installation](INSTALLATION.md).

@@ -18,6 +18,7 @@ const pdf = {
 };
 const context = vm.createContext({
     setTimeout: callback => callback(),
+    clearTimeout() {},
     Zotero: {
         HTTP: {request: async (_method, _url, options) => {
             requests.push(JSON.parse(options.body));
@@ -105,7 +106,7 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
     assert.equal(context.progressParent.track.style.display, "none");
     let sidenavStyles;
     const xul = (_namespace,tag) => ({
-        tag,ownerDocument:doc,style:{},classList:{add(){},remove(){},toggle(){}},
+        tag,ownerDocument:doc,style:{setProperty(name,value){this[name]=value;}},classList:{add(){},remove(){},toggle(){}},
         setAttribute() {},addEventListener() {},appendChild() {},append() {},
     });
     const doc = {
@@ -117,7 +118,7 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
         },
     };
     context.testWindow = {document:doc, clearTimeout() {}, MozXULElement:{insertFTLIfNeeded() {}}};
-    vm.runInContext("onMainWindowLoad({window:testWindow}); openSearchWindow = (id, tab) => { opened = {id, tab}; }", context);
+    vm.runInContext("onMainWindowLoad({window:testWindow}); openSearchWindow = (id, tab, button, win) => { opened = {id, tab, win}; }", context);
     assert.ok(sidenavStyles.includes('[data-pane$="-quote-search-section"]'),
         "The larger namespaced native icon is hidden before the sidebar renders");
     let quickButton;
@@ -148,10 +149,6 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
     assert.equal(buttonAnimations, 1, "The right bar button has a short click animation");
     quickButton.handlers.click({button:0,preventDefault() {},stopPropagation() {}});
     assert.equal(buttonAnimations, 2, "The click animation restarts on repeated clicks");
-    vm.runInContext("lastPanelCloseAt = Date.now()", context);
-    quickButton.handlers.click({button:0,preventDefault() {},stopPropagation() {}});
-    assert.equal(buttonAnimations, 2, "A close click cannot immediately reopen the panel");
-    vm.runInContext("lastPanelCloseAt = 0", context);
     const nativeWrapperClasses = new Set();
     nativeButton = {
         dataset: {pane: "quote-search\\@local\\.example-quote-search-section"},
@@ -175,10 +172,33 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
     quickDoc.querySelectorAll = () => [sidenav, secondSidenav];
     vm.runInContext('syncSidenavSearchButtons(quickWin)', context);
     assert.equal(secondQuick, undefined, "Only one fallback button may be created across sidebars");
+    // Both Zotero 11 library views can remain mounted. Use the selected view.
+    context.quickWin.Zotero_Tabs = {selectedIsLibrary:true};
+    context.quickWin.ZoteroPane = {libraryView:{getElement:() => secondSidenav},getSelectedLibraryIDs:()=>[8]};
+    vm.runInContext('syncSidenavSearchButtons(quickWin)', context);
+    assert.equal(quickButton.style.display, "none");
+    assert.equal(secondQuick.style.display, "flex");
+    secondQuick.handlers.click({button:0,preventDefault() {},stopPropagation() {}});
+    assert.equal(context.opened.id, 8);
+    assert.equal(context.opened.win, context.quickWin);
+    // A window can have only a reader tab in Zotero 11.
+    context.quickWin.Zotero_Tabs.selectedIsLibrary = false;
+    context.quickWin.ZoteroPane = {libraryView:null,getSelectedLibraryIDs:()=>[],
+        getSelectedItems:()=>[{libraryID:9}]};
+    quickDoc.getElementById = id => id === "zotero-context-pane-sidenav" ? sidenav : null;
+    vm.runInContext('syncSidenavSearchButtons(quickWin)', context);
+    assert.equal(secondQuick.style.display, "none");
+    assert.equal(quickButton.style.display, "flex");
+    quickButton.handlers.click({button:0,preventDefault() {},stopPropagation() {}});
+    assert.equal(context.opened.id,9);
+    assert.equal(context.opened.win,context.quickWin);
+    delete context.quickWin.Zotero_Tabs;
+    delete context.quickWin.ZoteroPane;
     let closeRemovals = 0;
     let listenerRemovals = 0;
     context.closeDoc = {removeEventListener() {listenerRemovals++;}};
     context.closeOverlay = {
+        style: {},
         classList: {remove() {}, add() {}},
         remove() {closeRemovals++;},
     };
@@ -187,27 +207,19 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
     vm.runInContext("dismissSearchWindow(closeDoc, closeOverlay, closeEscape)", context);
     assert.equal(closeRemovals, 1, "The first close action removes the panel once");
     assert.equal(listenerRemovals, 1, "Closing does not leave duplicate Escape handlers");
-    vm.runInContext("lastPanelCloseAt = 0", context);
-    const animationFrames = [];
     const animatedShell = {
         style: {},
         getBoundingClientRect: () => ({left:300,top:100,width:600,height:500}),
     };
-    context.animationOverlay = {
-        ownerDocument: {defaultView: {requestAnimationFrame(callback) {animationFrames.push(callback);}}},
-        classList: {remove() {}, add() {}},
-    };
+    const openingClasses = new Set();
+    context.animationOverlay = {classList: {add: name => openingClasses.add(name)}};
     context.animationShell = animatedShell;
     context.animationLaunch = {left:900,top:50,width:32,height:32};
     vm.runInContext("animateSearchWindow(animationOverlay, animationShell, animationLaunch)", context);
-    assert.equal(animatedShell.style.opacity, ".35", "The whole window starts near the clicked button");
-    assert.equal(animatedShell.style.transform, "translate3d(316px,-284px,0) scale(0.16)");
-    assert.equal(context.animationOverlay.zqsLaunchTransform, animatedShell.style.transform);
-    animationFrames.shift()();
-    animationFrames.shift()();
-    assert.equal(animatedShell.style.opacity, "1");
-    assert.equal(animatedShell.style.transform, "translate3d(0,0,0) scale(1)",
-        "The window and its close button grow together to full size");
+    assert.ok(openingClasses.has("zqs-entering"), "Opening still animates the overlay opacity");
+    assert.equal(animatedShell.style.transform, undefined, "Tab hit areas must stay fixed from the first frame");
+    assert.equal(context.animationOverlay.zqsLaunchTransform, "translate3d(316px,-284px,0) scale(0.16)",
+        "The original button position is still used for closing");
     let reversedRemovals = 0;
     context.reverseDoc = {removeEventListener() {}, defaultView: {getComputedStyle: () => ({opacity:"1"})}};
     context.reverseShell = {style: {transform:"translate3d(0,0,0) scale(1)"}};
@@ -217,14 +229,19 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
         style: {}, classList: {remove() {}, add() {}},
         remove() {reversedRemovals++;},
     };
-    vm.runInContext("dismissSearchWindow(reverseDoc, reverseOverlay, () => {}, reverseShell, true)", context);
+    let restoredFloatingAssistant = false;
+    context.afterReverse = () => {
+        assert.equal(reversedRemovals, 1, "Restore the floating assistant after removing the overlay");
+        restoredFloatingAssistant = true;
+    };
+    vm.runInContext("dismissSearchWindow(reverseDoc, reverseOverlay, () => {}, reverseShell, afterReverse)", context);
+    assert.equal(restoredFloatingAssistant, true);
     assert.equal(context.reverseShell.style.transform,
         "translate3d(316px,-284px,0) scale(0.16)",
         "Closing returns the entire window to its launch position");
     assert.equal(context.reverseShell.style.opacity, ".35");
     assert.equal(context.reverseOverlay.style.opacity, "0");
     assert.equal(reversedRemovals, 1);
-    vm.runInContext("lastPanelCloseAt = 0", context);
     let toggledClosed = 0;
     let tabChanges = 0;
     context.toggleButton = {getBoundingClientRect: () => ({left:900,top:50,width:32,height:32})};
@@ -315,6 +332,20 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
         navigate:async location => {spotlight = location;}});
     await vm.runInContext("openQuoteInPDF(hit)", context);
     assert.equal(spotlight.pageIndex, 4, "Unloaded reader tabs receive the destination too");
+    // Do not jump to another window's copy of the same PDF.
+    const ownReader = {itemID:11,_window:context.quickWin,_initPromise:Promise.resolve(),
+        navigate:async location => {spotlight=location;}};
+    const otherReader = {...ownReader,_window:{},
+        navigate:async () => {throw new Error("Wrong window");}};
+    context.quickWin.Zotero_Tabs = {selectedID:"own-reader"};
+    context.Zotero.Reader.getByTabID = () => undefined;
+    context.Zotero.Reader._readers = [otherReader,ownReader];
+    context.Zotero.Reader.open = async (_id,_location,options) => {
+        assert.equal(options.window,context.quickWin);
+    };
+    await vm.runInContext("openQuoteInPDF(hit, undefined, undefined, quickWin)",context);
+    assert.equal(spotlight.pageIndex,4);
+    delete context.Zotero.Reader._readers;
     delete context.Zotero.Reader.getByTabID;
     context.Zotero.HTTP.request = originalHTTP;
     let launches = 0;
@@ -322,6 +353,9 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
     const localRoot = "C:\\Users\\Test\\AppData\\Local";
     const serviceContext = vm.createContext({
         setTimeout: callback => callback(),
+        Services: {appinfo:{processID:42}},
+        PathUtils: {join:require("node:path").win32.join},
+        IOUtils: {exists:async()=>true},
         Zotero: {
             isWin: true,
             locale: "de-DE",
@@ -350,10 +384,12 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
                 "@mozilla.org/process/util;1": {createInstance: () => ({
                     init(file) {assert.ok(file.path.endsWith(".venv\\Scripts\\pythonw.exe"));},
                     runwAsync(args) {
-                        assert.equal(args.length,2);
+                        assert.equal(args.length,4);
                         assert.ok(args[0].includes("\\.zitatlotse\\"), "Prefer the shared profile path over virtualized AppData");
                         assert.ok(args[0].endsWith("backend\\launcher.py"));
                         assert.equal(args[1],"--supervise");
+                        assert.equal(args[2],"--owner-pid");
+                        assert.equal(args[3],"42");
                         launches++;
                         live = true;
                     },
@@ -363,19 +399,17 @@ const realOpenSearchWindow = vm.runInContext("openSearchWindow", context);
     });
     vm.runInContext(fs.readFileSync("plugin/bootstrap.js", "utf8"), serviceContext);
     let responses = await Promise.all([
-        vm.runInContext('serviceRequest("GET", "/status", {timeout:5000})', serviceContext),
-        vm.runInContext('serviceRequest("GET", "/status", {timeout:5000})', serviceContext),
+        vm.runInContext('startSearchService().then(()=>serviceRequest("GET", "/status", {timeout:5000}))', serviceContext),
+        vm.runInContext('startSearchService().then(()=>serviceRequest("GET", "/status", {timeout:5000}))', serviceContext),
     ]);
     assert.equal(launches, 1, "Concurrent requests start one local process");
     assert.equal(JSON.parse(responses[0].responseText).documents, 2);
     live = false;
-    const fileClass = serviceContext.Components.classes["@mozilla.org/file/local;1"];
-    const oldFactory = fileClass.createInstance;
-    fileClass.createInstance = () => ({initWithPath(){}, append(){}, exists:() => false});
-    await assert.rejects(vm.runInContext('serviceRequest("GET", "/status", {timeout:5000})', serviceContext),
+    serviceContext.IOUtils.exists = async () => false;
+    await assert.rejects(vm.runInContext('startSearchService()', serviceContext),
         /nicht vollständig installiert/, "Keep the precise missing-runtime error instead of a generic network message");
-    fileClass.createInstance = oldFactory;
-    await vm.runInContext('serviceRequest("GET", "/status", {timeout:5000})', serviceContext);
+    serviceContext.IOUtils.exists = async () => true;
+    await vm.runInContext('startSearchService()', serviceContext);
     assert.equal(launches, 2, "A failed startup must release the shared promise so a later request can recover");
     console.log("Einzel-PDF, Bibliotheksscan, Seitenbeleg und Seitenleistenknopf: OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -16,6 +16,8 @@ class ManifestTest(unittest.TestCase):
     def test_current_manifest_and_update_feed(self):
         validate_manifest(self.manifest)
         target = self.manifest["applications"]["zotero"]
+        self.assertEqual(target["strict_min_version"], "10.0")
+        self.assertEqual(target["strict_max_version"], "11.*")
         self.assertEqual(target["update_url"],
                          "https://raw.githubusercontent.com/Cuzimnero/zitatlotse/main/updates.json")
         feed = json.loads((ROOT / "updates.json").read_text(encoding="utf-8"))

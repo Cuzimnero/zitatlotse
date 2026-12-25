@@ -6,9 +6,9 @@
 
 Zitatlotse is an open-source [Zotero](https://www.zotero.org/) add-on for searching, reviewing and saving evidence from your PDF library.
 
-**Zotero 10 · Windows x64 · v0.33.1 · Experimental · MIT project code**
+**Zotero 10 and 11 · Windows x64 · v0.37.12 · Experimental · MIT project code**
 
-[Download XPI](https://github.com/Cuzimnero/zitatlotse/releases/download/v0.33.1/Zitatlotse-0.33.1.xpi) · [Release notes](docs/releases/v0.33.1.md) · [All features](docs/FEATURES.md)
+[Download XPI](https://github.com/Cuzimnero/zitatlotse/releases/download/v0.37.12/Zitatlotse-0.37.12.xpi) · [Release notes](docs/releases/v0.37.12.md) · [All features](docs/FEATURES.md)
 
 ## Quick chat in the library
 
@@ -36,17 +36,17 @@ Click the robot to open a one-line chat in Zotero's document list. Press Enter t
 
 1. Download the XPI above.
 2. In Zotero: **Tools → Add-ons → Install Add-on From File**, then restart.
-3. Process a PDF or choose **Process all new or changed PDFs**.
-4. Open the purple sidebar button. Configure an AI provider under **Connections** if needed.
+3. Accept the first-run runtime download, or select `windows-x64-runtime.zip` from the same release.
+4. Open the purple sidebar button and process a PDF. Configure an AI provider under **Connections** if needed.
 
-The XPI includes the Windows Python runtime. Search models download on first use. Existing indexes and saved quotations survive updates.
+Zitatlotse verifies the runtime's SHA-256 checksum before installing it and downloads search models on first use. Existing indexes and saved quotations survive updates.
 
-## New in 0.33
+## New in 0.37
 
-- **ChatGPT sign-in** with an eligible plan, account picker and model list.
-- **Copper robot** with quick search, animated progress and answers in Zotero.
-- **Evidence review** with completed-batch progress, adjustable DeepSeek pacing, and optional timing and token metrics.
-- **Lower-cost defaults** for new API connections.
+- **Zotero 11** support with multiple library tabs and windows. Connections and Settings stay accessible while their contents scroll.
+- **Smaller XPI** with a separately verified runtime. The local search service follows Zotero's startup and shutdown.
+- **Local search statistics** with time charts, token counts and estimated API costs.
+- **Floating robot** with a scrollable status and optional right-button positioning.
 
 ## Notes
 
